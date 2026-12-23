@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -227,6 +228,10 @@ type ReadOptions struct {
 	// Group starts at the offset the consumer group committed. It is used
 	// when From and Since are empty.
 	Group string
+	// Member and Epoch identify the lease that holds Group. They are sent
+	// when Member is not empty.
+	Member string
+	Epoch  uint64
 	// Limit is the maximum number of records. Zero means the server's
 	// default.
 	Limit int
@@ -247,6 +252,10 @@ func (c *Client) ReadRange(ctx context.Context, opts ReadOptions) (records []Rec
 	}
 	if opts.Group != "" {
 		q.Set("group", opts.Group)
+	}
+	if opts.Member != "" {
+		q.Set("member", opts.Member)
+		q.Set("epoch", strconv.FormatUint(opts.Epoch, 10))
 	}
 	if opts.Limit > 0 {
 		q.Set("limit", strconv.Itoa(opts.Limit))
@@ -274,6 +283,14 @@ type TailOptions struct {
 	// records the callback has processed, so that the next Tail with the
 	// same group continues from there.
 	Group string
+	// Member holds Group exclusively. Tail renews the lease until it
+	// returns, then releases it. Two tails with the same group and
+	// different members do not read at the same time: the second waits
+	// until the first stops or its lease expires.
+	Member string
+	// LeaseTTL is how long the lease lasts without a renewal. Zero means
+	// 30 seconds. Tail renews it sooner.
+	LeaseTTL time.Duration
 	// Wait is how long each request waits for new records. Zero means 30
 	// seconds.
 	Wait time.Duration
@@ -290,7 +307,27 @@ type TailOptions struct {
 // program stops half-way, the records that were not committed are delivered
 // again next time: fn may see a record more than once, never less.
 func (c *Client) Tail(ctx context.Context, opts TailOptions, fn func(Record) error) error {
-	read := ReadOptions{From: opts.From, Group: opts.Group, Limit: opts.Limit, Wait: opts.Wait}
+	if opts.Member != "" && opts.Group == "" {
+		return errors.New("a member needs a consumer group")
+	}
+	readCtx := ctx
+	var epoch atomic.Uint64
+	if opts.Member != "" {
+		ttl := opts.LeaseTTL
+		if ttl <= 0 {
+			ttl = 30 * time.Second
+		}
+		lease, err := c.waitLease(ctx, opts.Group, opts.Member, ttl)
+		if err != nil {
+			return err
+		}
+		epoch.Store(lease.Epoch)
+		var stopRenew context.CancelFunc
+		readCtx, stopRenew = c.keepLease(ctx, opts.Group, opts.Member, ttl, &epoch)
+		defer stopRenew()
+	}
+
+	read := ReadOptions{From: opts.From, Group: opts.Group, Member: opts.Member, Limit: opts.Limit, Wait: opts.Wait}
 	if read.Wait <= 0 {
 		read.Wait = 30 * time.Second
 	}
@@ -298,10 +335,14 @@ func (c *Client) Tail(ctx context.Context, opts TailOptions, fn func(Record) err
 		read.From = "latest"
 	}
 	for {
-		records, next, err := c.ReadRange(ctx, read)
+		read.Epoch = epoch.Load()
+		records, next, err := c.ReadRange(readCtx, read)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if opts.Member != "" && errors.Is(err, context.Canceled) {
+				return errors.New("lost the consumer lease")
 			}
 			return err
 		}
@@ -314,7 +355,7 @@ func (c *Client) Tail(ctx context.Context, opts TailOptions, fn func(Record) err
 			// The records are processed: commit them even if the context
 			// ended meanwhile, so that they are not delivered again.
 			commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			err := c.Commit(commitCtx, opts.Group, next)
+			err := c.commit(commitCtx, opts.Group, next, opts.Member, epoch.Load())
 			cancel()
 			if err != nil {
 				return err
@@ -327,12 +368,121 @@ func (c *Client) Tail(ctx context.Context, opts TailOptions, fn func(Record) err
 	}
 }
 
+// keepLease renews the lease until the returned function is called, which
+// also releases it. The read context ends when a renewal fails, so Tail
+// stops instead of reading without the lease.
+func (c *Client) keepLease(ctx context.Context, group, member string, ttl time.Duration, epoch *atomic.Uint64) (context.Context, context.CancelFunc) {
+	interval := ttl / 3
+	if interval < 200*time.Millisecond {
+		interval = 200 * time.Millisecond
+	}
+	hbCtx, cancelHB := context.WithCancel(ctx)
+	readCtx, cancelRead := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				got, err := c.AcquireLease(hbCtx, group, member, ttl)
+				if err != nil {
+					if hbCtx.Err() == nil {
+						cancelRead()
+					}
+					return
+				}
+				epoch.Store(got.Epoch)
+			}
+		}
+	}()
+	var once atomic.Bool
+	stop := func() {
+		if !once.CompareAndSwap(false, true) {
+			return
+		}
+		cancelHB()
+		<-done
+		cancelRead()
+		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = c.ReleaseLease(relCtx, group, member, epoch.Load())
+		cancel()
+	}
+	return readCtx, stop
+}
+
+// waitLease acquires the lease, retrying while another member holds it.
+func (c *Client) waitLease(ctx context.Context, group, member string, ttl time.Duration) (Lease, error) {
+	for {
+		lease, err := c.AcquireLease(ctx, group, member, ttl)
+		if err == nil {
+			return lease, nil
+		}
+		var apiErr *Error
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+			return Lease{}, err
+		}
+		timer := time.NewTimer(500 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return Lease{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// Lease is one member's exclusive hold on a consumer group.
+type Lease struct {
+	Group   string    `json:"group"`
+	Member  string    `json:"member"`
+	Epoch   uint64    `json:"epoch"`
+	Offset  uint64    `json:"offset"`
+	Lag     uint64    `json:"lag"`
+	Expires time.Time `json:"expires"`
+}
+
+// AcquireLease holds the group as member for ttl. The same member can call
+// it again to renew. ttl zero asks the server for its default.
+func (c *Client) AcquireLease(ctx context.Context, group, member string, ttl time.Duration) (Lease, error) {
+	body := struct {
+		Member string `json:"member"`
+		TTL    string `json:"ttl,omitempty"`
+	}{Member: member}
+	if ttl > 0 {
+		body.TTL = ttl.String()
+	}
+	var out Lease
+	err := c.call(ctx, http.MethodPost, c.topicPath("/consumers/"+url.PathEscape(group)+"/lease"), nil, body, &out)
+	return out, err
+}
+
+// ReleaseLease gives the group up.
+func (c *Client) ReleaseLease(ctx context.Context, group, member string, epoch uint64) error {
+	q := url.Values{}
+	q.Set("member", member)
+	q.Set("epoch", strconv.FormatUint(epoch, 10))
+	return c.call(ctx, http.MethodDelete, c.topicPath("/consumers/"+url.PathEscape(group)+"/lease"), q, nil, nil)
+}
+
 // Commit stores the next offset the consumer group will read: one more than
 // the last record it processed.
 func (c *Client) Commit(ctx context.Context, group string, offset uint64) error {
+	return c.commit(ctx, group, offset, "", 0)
+}
+
+func (c *Client) commit(ctx context.Context, group string, offset uint64, member string, epoch uint64) error {
 	body := struct {
-		Offset uint64 `json:"offset"`
-	}{offset}
+		Offset uint64  `json:"offset"`
+		Member string  `json:"member,omitempty"`
+		Epoch  *uint64 `json:"epoch,omitempty"`
+	}{Offset: offset, Member: member}
+	if member != "" {
+		body.Epoch = &epoch
+	}
 	return c.call(ctx, http.MethodPut, c.topicPath("/consumers/"+url.PathEscape(group)+"/offset"), nil, body, nil)
 }
 

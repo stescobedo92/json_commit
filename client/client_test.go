@@ -193,6 +193,59 @@ func TestWithAPIKey(t *testing.T) {
 	}
 }
 
+func TestTailHoldsTheGroupUntilItStops(t *testing.T) {
+	c := newClient(t, startServer(t))
+	ctx := context.Background()
+	if _, err := c.Produce(ctx, client.Record{Value: []byte("a")}); err != nil {
+		t.Fatal(err)
+	}
+
+	tailCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	got := make(chan struct{})
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.Tail(tailCtx, client.TailOptions{
+			Group: "billing", Member: "w1", From: "earliest", Wait: time.Second,
+		}, func(client.Record) error {
+			select {
+			case <-got:
+			default:
+				close(got)
+			}
+			<-tailCtx.Done()
+			return nil
+		})
+	}()
+	select {
+	case <-got:
+	case err := <-errCh:
+		t.Fatalf("tail: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("tail did not read the record")
+	}
+
+	_, err := c.AcquireLease(ctx, "billing", "w2", time.Second)
+	var apiErr *client.Error
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+		t.Fatalf("second member: err = %v, want HTTP 409", err)
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("tail ended with %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("tail did not stop")
+	}
+
+	lease, err := c.AcquireLease(ctx, "billing", "w2", time.Second)
+	if err != nil || lease.Epoch != 2 {
+		t.Fatalf("after release: lease = %+v, err = %v; want epoch 2", lease, err)
+	}
+}
+
 func TestProduceIfRejectsAStaleOffset(t *testing.T) {
 	c := newClient(t, startServer(t))
 	ctx := context.Background()

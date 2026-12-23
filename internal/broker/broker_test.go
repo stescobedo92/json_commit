@@ -367,6 +367,67 @@ func TestIdempotencyKeySurvivesRestart(t *testing.T) {
 	}
 }
 
+func TestLeaseIsExclusiveAndSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	clock := &testClock{now: t0}
+	open := func() *Broker {
+		return mustOpen(t, Config{DataDir: dir, Log: commitlog.Config{Now: clock.Now}})
+	}
+	b := open()
+	topic := mustTopic(t, b, "")
+	produce(t, topic, "a", "b")
+
+	lease, renewed, err := topic.AcquireLease("billing", "w1", time.Second)
+	if err != nil || renewed || lease.Epoch != 1 || lease.Offset != 0 || lease.Lag != 2 {
+		t.Fatalf("acquire = %+v, renewed %v, err %v; want epoch 1 at offset 0", lease, renewed, err)
+	}
+	if _, renewed, err = topic.AcquireLease("billing", "w1", time.Second); err != nil || !renewed {
+		t.Fatalf("renew = renewed %v, err %v; want a renewal", renewed, err)
+	}
+	if got, _, _ := topic.AcquireLease("billing", "w1", time.Second); got.Epoch != 1 {
+		t.Fatalf("renewed epoch = %d, want 1", got.Epoch)
+	}
+	if _, _, err := topic.AcquireLease("billing", "w2", time.Second); !errors.Is(err, ErrLeaseHeld) {
+		t.Fatalf("second member: err = %v, want ErrLeaseHeld", err)
+	}
+	if err := topic.Commit("billing", 1); !errors.Is(err, ErrLeaseHeld) {
+		t.Fatalf("commit without the lease: err = %v, want ErrLeaseHeld", err)
+	}
+	if err := topic.CommitAs("billing", 1, "w1", 0); !errors.Is(err, ErrStaleLease) {
+		t.Fatalf("stale epoch: err = %v, want ErrStaleLease", err)
+	}
+	if err := topic.CommitAs("billing", 1, "w1", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := topic.AcquireLease("billing", "", time.Second); !errors.Is(err, ErrInvalidName) {
+		t.Fatalf("empty member: err = %v, want ErrInvalidName", err)
+	}
+
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b = open()
+	topic = mustTopic(t, b, "")
+	if _, _, err := topic.AcquireLease("billing", "w2", time.Second); !errors.Is(err, ErrLeaseHeld) {
+		t.Fatalf("after restart: err = %v, want ErrLeaseHeld", err)
+	}
+	clock.Advance(2 * time.Second)
+	lease, _, err = topic.AcquireLease("billing", "w2", time.Second)
+	if err != nil || lease.Epoch != 2 || lease.Offset != 1 {
+		t.Fatalf("takeover = %+v, err %v; want epoch 2 at the committed offset", lease, err)
+	}
+	if err := topic.ReleaseLease("billing", "w1", 2); !errors.Is(err, ErrLeaseHeld) {
+		t.Fatalf("release by the previous member: err = %v, want ErrLeaseHeld", err)
+	}
+	if err := topic.ReleaseLease("billing", "w2", 2); err != nil {
+		t.Fatal(err)
+	}
+	lease, _, err = topic.AcquireLease("billing", "w1", time.Second)
+	if err != nil || lease.Epoch != 3 {
+		t.Fatalf("after release = %+v, err %v; want epoch 3", lease, err)
+	}
+}
+
 func TestIdempotencyKeyExpires(t *testing.T) {
 	clock := &testClock{now: t0}
 	b := mustOpen(t, Config{IdempotencyTTL: time.Minute, Log: commitlog.Config{Now: clock.Now}})

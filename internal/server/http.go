@@ -237,9 +237,12 @@ type CreateTopicRequest struct {
 }
 
 type ConsumerInfo struct {
-	Group  string `json:"group"`
-	Offset uint64 `json:"offset"`
-	Lag    uint64 `json:"lag"`
+	Group        string     `json:"group"`
+	Offset       uint64     `json:"offset"`
+	Lag          uint64     `json:"lag"`
+	Member       string     `json:"member,omitempty"`
+	Epoch        uint64     `json:"epoch,omitempty"`
+	LeaseExpires *time.Time `json:"lease_expires,omitempty"`
 }
 
 type ConsumersResponse struct {
@@ -248,6 +251,22 @@ type ConsumersResponse struct {
 
 type CommitRequest struct {
 	Offset *uint64 `json:"offset"`
+	Member string  `json:"member,omitempty"`
+	Epoch  *uint64 `json:"epoch,omitempty"`
+}
+
+type LeaseRequest struct {
+	Member string `json:"member"`
+	TTL    string `json:"ttl,omitempty"`
+}
+
+type LeaseInfo struct {
+	Group   string    `json:"group"`
+	Member  string    `json:"member"`
+	Epoch   uint64    `json:"epoch"`
+	Offset  uint64    `json:"offset"`
+	Lag     uint64    `json:"lag"`
+	Expires time.Time `json:"expires"`
 }
 
 type ImportResponse struct {

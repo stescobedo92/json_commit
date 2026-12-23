@@ -40,6 +40,10 @@ var (
 	ErrTooManyGroups       = errors.New("too many consumer groups in the topic")
 	ErrOffsetOutOfRange    = errors.New("offset is past the end of the log")
 	ErrIdempotencyMismatch = errors.New("idempotency key was already used for a different request")
+	// ErrLeaseHeld means another member still holds the group's lease.
+	ErrLeaseHeld = errors.New("consumer group is held by another member")
+	// ErrStaleLease means the member's lease was replaced or renewed under a new epoch.
+	ErrStaleLease = errors.New("consumer lease is out of date")
 	// ErrClosed is returned once the broker is closed or the topic deleted.
 	ErrClosed = commitlog.ErrClosed
 )
@@ -223,6 +227,7 @@ func (b *Broker) openTopic(name string) (*Topic, error) {
 		dir:    logCfg.Dir,
 		now:    b.cfg.Log.Now,
 		groups: make(map[string]uint64),
+		leases: make(map[string]lease),
 		// Every commit rewrites the file with all the groups, so their
 		// number has to stay small.
 		maxGroups: b.cfg.MaxGroupsPerTopic,

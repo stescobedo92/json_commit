@@ -58,7 +58,9 @@ func statusOf(err error) int {
 		errors.Is(err, broker.ErrDefaultTopic),
 		errors.Is(err, broker.ErrTooManyTopics),
 		errors.Is(err, broker.ErrTooManyGroups),
-		errors.Is(err, commitlog.ErrConditionNotMet):
+		errors.Is(err, commitlog.ErrConditionNotMet),
+		errors.Is(err, broker.ErrLeaseHeld),
+		errors.Is(err, broker.ErrStaleLease):
 		return http.StatusConflict
 	case errors.Is(err, commitlog.ErrRecordTooLarge):
 		return http.StatusRequestEntityTooLarge
@@ -331,6 +333,9 @@ func (s *Server) handleReadRange(w http.ResponseWriter, r *http.Request) {
 		respondWithError(w, http.StatusBadRequest, problem)
 		return
 	}
+	if !s.guardGroup(w, r, topic) {
+		return
+	}
 
 	l := topic.Log()
 	records, next, err := l.ReadRange(from, limit, rangeBytes)
@@ -353,6 +358,10 @@ func (s *Server) handleReadRange(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	// The lease can be lost while the request waits.
+	if !s.guardGroup(w, r, topic) {
+		return
+	}
 	s.metrics.read.With(topic.Name()).Add(uint64(len(records)))
 	respondWithJSON(w, http.StatusOK, RangeResponse{Records: records, NextOffset: next})
 }
@@ -360,6 +369,9 @@ func (s *Server) handleReadRange(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	topic, ok := s.topic(w, r)
 	if !ok {
+		return
+	}
+	if !s.guardGroup(w, r, topic) {
 		return
 	}
 	var from uint64
@@ -401,6 +413,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	l := topic.Log()
 	var buf bytes.Buffer
 	for {
+		if err := groupLease(r, topic); err != nil {
+			return
+		}
 		records, next, err := l.ReadRange(from, defaultLimit, rangeBytes)
 		if err != nil {
 			return
@@ -707,7 +722,12 @@ func (s *Server) handleDeleteTopic(w http.ResponseWriter, r *http.Request) {
 // ---- consumer groups ----
 
 func consumerInfo(g broker.Group) ConsumerInfo {
-	return ConsumerInfo{Group: g.Name, Offset: g.Offset, Lag: g.Lag}
+	info := ConsumerInfo{Group: g.Name, Offset: g.Offset, Lag: g.Lag, Member: g.Member, Epoch: g.Epoch}
+	if !g.LeaseExpires.IsZero() {
+		expires := g.LeaseExpires
+		info.LeaseExpires = &expires
+	}
+	return info
 }
 
 func (s *Server) handleListConsumers(w http.ResponseWriter, r *http.Request) {
@@ -750,12 +770,127 @@ func (s *Server) handleCommitOffset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("group")
-	if err := topic.Commit(name, *req.Offset); err != nil {
+	member := req.Member
+	var epoch uint64
+	if member != "" {
+		if req.Epoch == nil {
+			respondWithError(w, http.StatusBadRequest, "missing 'epoch'")
+			return
+		}
+		epoch = *req.Epoch
+	}
+	if err := topic.CommitAs(name, *req.Offset, member, epoch); err != nil {
 		s.fail(w, r, err)
 		return
 	}
 	group, _ := topic.Group(name)
 	respondWithJSON(w, http.StatusOK, consumerInfo(group))
+}
+
+func (s *Server) handleAcquireLease(w http.ResponseWriter, r *http.Request) {
+	var req LeaseRequest
+	if _, ok := s.readJSON(w, r, &req); !ok {
+		return
+	}
+	if req.Member == "" {
+		respondWithError(w, http.StatusBadRequest, "missing 'member'")
+		return
+	}
+	ttl, err := parseLeaseTTL(req.TTL)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	topic, ok := s.topic(w, r)
+	if !ok {
+		return
+	}
+	lease, _, err := topic.AcquireLease(r.PathValue("group"), req.Member, ttl)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	respondWithJSON(w, http.StatusOK, leaseJSON(lease))
+}
+
+func (s *Server) handleReleaseLease(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	member := q.Get("member")
+	if member == "" {
+		respondWithError(w, http.StatusBadRequest, "missing 'member'")
+		return
+	}
+	if q.Get("epoch") == "" {
+		respondWithError(w, http.StatusBadRequest, "missing 'epoch'")
+		return
+	}
+	epoch, err := parseEpoch(q.Get("epoch"))
+	if err != nil {
+		respondWithError(w, http.StatusBadRequest, "Invalid 'epoch' parameter: use an integer")
+		return
+	}
+	topic, ok := s.topic(w, r)
+	if !ok {
+		return
+	}
+	if err := topic.ReleaseLease(r.PathValue("group"), member, epoch); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// guardGroup writes the response and reports false when the caller may not
+// read as the group it named. A group with no lease stays open.
+func (s *Server) guardGroup(w http.ResponseWriter, r *http.Request, topic *broker.Topic) bool {
+	if err := groupLease(r, topic); err != nil {
+		if errors.Is(err, errBadEpoch) {
+			respondWithError(w, http.StatusBadRequest, "Invalid 'epoch' parameter: use an integer")
+			return false
+		}
+		s.fail(w, r, err)
+		return false
+	}
+	return true
+}
+
+var errBadEpoch = errors.New("invalid epoch")
+
+func groupLease(r *http.Request, topic *broker.Topic) error {
+	group := r.URL.Query().Get("group")
+	if group == "" {
+		return nil
+	}
+	epoch, err := parseEpoch(r.URL.Query().Get("epoch"))
+	if err != nil {
+		return errBadEpoch
+	}
+	return topic.CheckLease(group, r.URL.Query().Get("member"), epoch)
+}
+
+func parseEpoch(value string) (uint64, error) {
+	if value == "" {
+		return 0, nil
+	}
+	return strconv.ParseUint(value, 10, 64)
+}
+
+func parseLeaseTTL(value string) (time.Duration, error) {
+	if value == "" {
+		return 0, nil
+	}
+	ttl, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%w: ttl must be a duration such as 30s", broker.ErrInvalidName)
+	}
+	return ttl, nil
+}
+
+func leaseJSON(l broker.Lease) LeaseInfo {
+	return LeaseInfo{
+		Group: l.Group, Member: l.Member, Epoch: l.Epoch,
+		Offset: l.Offset, Lag: l.Lag, Expires: l.Expires,
+	}
 }
 
 func (s *Server) handleDeleteOffset(w http.ResponseWriter, r *http.Request) {

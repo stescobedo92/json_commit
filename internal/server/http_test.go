@@ -799,6 +799,39 @@ func TestIdempotencyKeyOnBatches(t *testing.T) {
 	}
 }
 
+func TestOneMemberHoldsTheGroup(t *testing.T) {
+	e := newEnv(t)
+	e.produce("/records", "a", "b")
+
+	var lease struct {
+		Epoch  uint64 `json:"epoch"`
+		Member string `json:"member"`
+		Offset uint64 `json:"offset"`
+	}
+	e.do("POST", "/consumers/billing/lease", `{"member":"w1","ttl":"1s"}`).wantStatus(http.StatusOK).decode(&lease)
+	if lease.Epoch != 1 || lease.Member != "w1" || lease.Offset != 0 {
+		t.Fatalf("lease = %+v", lease)
+	}
+	e.do("GET", "/records", "").wantStatus(http.StatusOK)
+	e.do("POST", "/consumers/billing/lease", `{"member":"w2"}`).
+		wantError(http.StatusConflict, "consumer group is held by another member")
+	e.do("GET", "/records?group=billing", "").
+		wantError(http.StatusConflict, "consumer group is held by another member")
+	e.do("GET", "/records?group=billing&member=w1&epoch=1", "").wantStatus(http.StatusOK)
+	e.do("PUT", "/consumers/billing/offset", `{"offset":1}`).
+		wantError(http.StatusConflict, "consumer group is held by another member")
+	e.do("PUT", "/consumers/billing/offset", `{"offset":1,"member":"w1","epoch":1}`).wantStatus(http.StatusOK)
+	e.do("DELETE", "/consumers/billing/lease?member=w1&epoch=1", "").wantStatus(http.StatusNoContent)
+
+	e.do("POST", "/consumers/billing/lease", `{"member":"w2","ttl":"1s"}`).wantStatus(http.StatusOK).decode(&lease)
+	if lease.Epoch != 2 {
+		t.Fatalf("epoch after the release = %d, want 2", lease.Epoch)
+	}
+	e.do("POST", "/consumers/billing/lease", `{"ttl":"1s"}`).wantError(http.StatusBadRequest, "missing 'member'")
+	e.do("POST", "/consumers/billing/lease", `{"member":"w2","ttl":"nope"}`).
+		wantError(http.StatusBadRequest, "invalid name: ttl must be a duration such as 30s")
+}
+
 func TestConditionalAppend(t *testing.T) {
 	e := newEnv(t)
 	body := fmt.Sprintf(`{"record":{"key":"acct","value":%q},"expected_offset":0,"expected_key_offset":null}`, b64("v1"))

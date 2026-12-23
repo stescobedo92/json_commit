@@ -65,6 +65,10 @@ var (
 		"Start at the offset this consumer group committed, or at the earliest record if it committed none. Ignored when from or since is given."}
 	paramLimit = paramDoc{"limit", "query", "integer",
 		"Maximum number of records to return, from 1 to 1000. The default is 100."}
+	paramMember = paramDoc{"member", "query", "string",
+		"Member that holds the group's lease. Required, with epoch, when the group has a live lease."}
+	paramEpoch = paramDoc{"epoch", "query", "integer",
+		"Epoch of the lease returned when it was acquired. A renewal keeps the epoch; a new holder gets the next one."}
 	paramWait = paramDoc{"wait", "query", "string",
 		`When there is nothing to return, wait up to this long for new records: a duration such as "30s", or a number of seconds. The longest wait is 60 seconds.`}
 	paramIdempotencyKey = paramDoc{"Idempotency-Key", "header", "string",
@@ -92,17 +96,17 @@ func (s *Server) routes() []route {
 		{method: "GET", path: "/records", scoped: true, handler: s.handleReadRange, doc: opDoc{
 			id: "readRecords", tag: "records", summary: "Read a range of records",
 			desc:   "Returns records in offset order and the offset to continue from. Pass next_offset as from in the following request. With wait, an empty answer is held until records arrive (long polling).",
-			params: []paramDoc{paramFrom, paramSince, paramGroup, paramLimit, paramWait},
+			params: []paramDoc{paramFrom, paramSince, paramGroup, paramMember, paramEpoch, paramLimit, paramWait},
 			ok:     respDoc{status: 200, desc: "The records, possibly none.", schema: "RangeResponse"},
-			errors: []int{400, 404},
+			errors: []int{400, 404, 409},
 		}},
 		{method: "GET", path: streamPath, scoped: true, handler: s.handleStream, doc: opDoc{
 			id: "streamRecords", tag: "records", summary: "Follow the topic as server-sent events",
 			desc: `Sends every record as an event named "record", whose id is the offset and whose data is the record as JSON. It starts at the end of the topic unless from, since or group say otherwise. A client that reconnects with Last-Event-ID continues after that offset. Comment lines are sent while there is nothing new.`,
-			params: []paramDoc{paramFrom, paramSince, paramGroup,
+			params: []paramDoc{paramFrom, paramSince, paramGroup, paramMember, paramEpoch,
 				{"Last-Event-ID", "header", "integer", "Offset of the last event received. The stream continues after it."}},
 			ok:     respDoc{status: 200, desc: "The stream of events.", contentType: "text/event-stream"},
-			errors: []int{400, 404},
+			errors: []int{400, 404, 409},
 		}},
 		{method: "GET", path: "/records/{offset}", scoped: true, handler: s.handleConsume, doc: opDoc{
 			id: "readRecord", tag: "records", summary: "Read one record",
@@ -145,7 +149,23 @@ func (s *Server) routes() []route {
 			desc:   "Stores the next offset the group will read, so that it can continue from there later. Commit after processing the records, not before: a consumer that stops half-way then reads them again instead of losing them.",
 			body:   &bodyDoc{schema: "CommitRequest"},
 			ok:     respDoc{status: 200, desc: "The position of the group.", schema: "Consumer"},
-			errors: []int{400, 404},
+			errors: []int{400, 404, 409},
+		}},
+		{method: "POST", path: "/consumers/{group}/lease", scoped: true, handler: s.handleAcquireLease, doc: opDoc{
+			id: "acquireLease", tag: "consumers", summary: "Hold a consumer group exclusively",
+			desc: "Gives the member the group for the ttl, which defaults to 30 seconds and must be from 1s to 2m. " +
+				"The same member can call it again to renew, and keeps the epoch. Another member is refused with 409 until the lease expires. " +
+				"While a lease is live, a read that uses the group and a commit of its offset must send this member and epoch.",
+			body:   &bodyDoc{schema: "LeaseRequest"},
+			ok:     respDoc{status: 200, desc: "The member holds the group. A renewal keeps the epoch.", schema: "Lease"},
+			errors: []int{400, 404, 409},
+		}},
+		{method: "DELETE", path: "/consumers/{group}/lease", scoped: true, handler: s.handleReleaseLease, doc: opDoc{
+			id: "releaseLease", tag: "consumers", summary: "Give up a consumer group",
+			desc:   "Ends the lease when the member and the epoch match. The next holder gets a newer epoch.",
+			params: []paramDoc{paramMember, {"epoch", "query", "integer", "Epoch of the lease to release."}},
+			ok:     respDoc{status: 204, desc: "The lease was released, or it had already expired."},
+			errors: []int{400, 404, 409},
 		}},
 		{method: "DELETE", path: "/consumers/{group}/offset", scoped: true, handler: s.handleDeleteOffset, doc: opDoc{
 			id: "deleteConsumerOffset", tag: "consumers", summary: "Forget a consumer group",

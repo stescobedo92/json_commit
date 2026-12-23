@@ -9,8 +9,9 @@ It is one static binary with no dependencies outside the Go standard library. Th
 - **Topics**: any number of independent logs in one server. The plain `/records` endpoints work on a topic called `default`.
 - **Reads that fit the consumer**: one record, a range, a request that waits until records arrive (long polling), or a live stream (server-sent events).
 - **Batches**: several records appended together, all or none.
-- **Consumer groups**: a group commits the offset it has processed and continues from there later.
-- **Idempotent writes**: with an `Idempotency-Key`, a request that is retried stores its records once.
+- **Conditional appends**: a write is stored only when the next offset, or the latest record of a key, is still the one the client read.
+- **Consumer groups**: a group commits the offset it has processed and continues from there later. A lease keeps a single member reading the group.
+- **Idempotent writes**: with an `Idempotency-Key`, a request that is retried stores its records once. The key is kept on disk until it expires.
 - **Storage on disk**: append-only segment files with checksums and an index. After a crash the log is recovered when the server starts. Without a data directory everything stays in memory.
 - **Retention**: keep the newest records by count, by size or by age.
 - **Backup**: export a topic as JSON Lines and import it again.
@@ -197,6 +198,35 @@ curl http://localhost:8080/consumers/billing/offset
 
 `lag` is the number of records the group has not read yet.
 
+### One reader at a time
+
+A group on its own is a bookmark: two processes that use it read the same records. A lease makes one of them the reader. The other waits until the lease expires or is released, then takes over, and the first can no longer commit.
+
+```bash
+curl -X POST http://localhost:8080/consumers/billing/lease -d '{"member": "billing-1", "ttl": "30s"}'
+```
+
+```json
+{"group": "billing", "member": "billing-1", "epoch": 1, "offset": 0, "lag": 4, "expires": "2026-01-02T15:04:35Z"}
+```
+
+Renew it with the same request before it expires. The epoch stays. After it expires, the next holder gets the next epoch, and a commit that still carries the old one is refused. While the lease is live, a read that uses the group and a commit of its offset send the member and the epoch:
+
+```bash
+curl "http://localhost:8080/records?group=billing&member=billing-1&epoch=1&wait=30s"
+curl -X PUT http://localhost:8080/consumers/billing/offset \
+  -d '{"offset": 4, "member": "billing-1", "epoch": 1}'
+curl -X DELETE "http://localhost:8080/consumers/billing/lease?member=billing-1&epoch=1"
+```
+
+`json_commit tail` does the acquire, the renewal and the release:
+
+```bash
+json_commit tail --group billing --member billing-1
+```
+
+Use a different member name for each process. A read that does not name the group is unchanged: the lease guards the group, not the topic.
+
 ### Retry without duplicates
 
 A client that gets no answer cannot know whether its record was stored. With an `Idempotency-Key` it can send the request again:
@@ -233,6 +263,7 @@ json_commit produce --topic orders --key order-42 --header kind=created "paid"
 json_commit read --from 10 --limit 5            # values only
 json_commit read --json 3                       # the whole record at offset 3
 json_commit tail --group billing                # follow, and remember the position
+json_commit tail --group billing --member billing-1   # one reader at a time
 
 json_commit info --topic orders
 json_commit topics create orders

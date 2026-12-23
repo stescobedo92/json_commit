@@ -191,6 +191,12 @@ func TestProduceWithIdempotencyKey(t *testing.T) {
 	}
 }
 
+func TestTailMemberNeedsAGroup(t *testing.T) {
+	if r := run(nil, "", "tail", "--member", "w1"); r.code != 2 {
+		t.Fatalf("exit code %d, want 2; stderr: %s", r.code, r.stderr)
+	}
+}
+
 func TestProduceExpectedOffset(t *testing.T) {
 	url, _ := startServer(t)
 

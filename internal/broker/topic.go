@@ -32,6 +32,7 @@ type Topic struct {
 
 	gmu       sync.Mutex
 	groups    map[string]uint64
+	leases    map[string]lease
 	maxGroups int
 	closed    bool
 
@@ -46,6 +47,11 @@ type Group struct {
 	Offset uint64
 	// Lag is how many records the group still has to read.
 	Lag uint64
+	// Member, Epoch and LeaseExpires describe a lease that has not expired.
+	// Epoch is zero when nobody holds the group.
+	Member       string
+	Epoch        uint64
+	LeaseExpires time.Time
 }
 
 func (t *Topic) Name() string { return t.name }
@@ -98,6 +104,13 @@ func (t *Topic) Produce(records []commitlog.Record, idempotencyKey string, finge
 
 // Commit records that the group has read everything below offset.
 func (t *Topic) Commit(group string, offset uint64) error {
+	return t.CommitAs(group, offset, "", 0)
+}
+
+// CommitAs is Commit for a member that holds the group's lease. member and
+// epoch are ignored when nobody holds the group. When somebody does, they
+// have to match, so a member whose lease was taken cannot move the offset.
+func (t *Topic) CommitAs(group string, offset uint64, member string, epoch uint64) error {
 	if !groupNameRE.MatchString(group) {
 		return fmt.Errorf("%w: a consumer group name has 1 to 100 characters: letters, digits, '.', '_' and '-'", ErrInvalidName)
 	}
@@ -105,6 +118,9 @@ func (t *Topic) Commit(group string, offset uint64) error {
 	defer t.gmu.Unlock()
 	if t.closed {
 		return ErrClosed
+	}
+	if err := t.checkLeaseLocked(group, member, epoch, t.now()); err != nil {
+		return err
 	}
 	if offset > t.log.NextOffset() {
 		return ErrOffsetOutOfRange
@@ -145,8 +161,13 @@ func (t *Topic) DeleteGroup(group string) error {
 		return ErrGroupNotFound
 	}
 	delete(t.groups, group)
+	prev, hadLease := t.leases[group]
+	delete(t.leases, group)
 	if err := t.saveGroupsLocked(); err != nil {
 		t.groups[group] = old
+		if hadLease {
+			t.leases[group] = prev
+		}
 		return err
 	}
 	return nil
@@ -154,26 +175,47 @@ func (t *Topic) DeleteGroup(group string) error {
 
 // Group returns the position of one group.
 func (t *Topic) Group(name string) (Group, bool) {
-	offset, ok := t.Committed(name)
+	t.gmu.Lock()
+	offset, ok := t.groups[name]
+	held, member, epoch, expires := t.heldLocked(name, t.now())
+	t.gmu.Unlock()
 	if !ok {
 		return Group{}, false
 	}
-	return t.groupInfo(name, offset, t.log.Stats()), true
+	g := t.groupInfo(name, offset, t.log.Stats())
+	if held {
+		g.Member, g.Epoch, g.LeaseExpires = member, epoch, expires
+	}
+	return g, true
 }
 
 // Groups lists the consumer groups by name.
 func (t *Topic) Groups() []Group {
 	t.gmu.Lock()
-	offsets := make(map[string]uint64, len(t.groups))
+	type snap struct {
+		offset  uint64
+		held    bool
+		member  string
+		epoch   uint64
+		expires time.Time
+	}
+	snaps := make(map[string]snap, len(t.groups))
+	now := t.now()
 	for name, offset := range t.groups {
-		offsets[name] = offset
+		s := snap{offset: offset}
+		s.held, s.member, s.epoch, s.expires = t.heldLocked(name, now)
+		snaps[name] = s
 	}
 	t.gmu.Unlock()
 
 	st := t.log.Stats()
-	out := make([]Group, 0, len(offsets))
-	for name, offset := range offsets {
-		out = append(out, t.groupInfo(name, offset, st))
+	out := make([]Group, 0, len(snaps))
+	for name, s := range snaps {
+		g := t.groupInfo(name, s.offset, st)
+		if s.held {
+			g.Member, g.Epoch, g.LeaseExpires = s.member, s.epoch, s.expires
+		}
+		out = append(out, g)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -189,7 +231,14 @@ func (t *Topic) groupInfo(name string, offset uint64, st commitlog.Stats) Group 
 }
 
 type groupsDoc struct {
-	Groups map[string]uint64 `json:"groups"`
+	Groups map[string]uint64   `json:"groups"`
+	Leases map[string]leaseDoc `json:"leases,omitempty"`
+}
+
+type leaseDoc struct {
+	Member  string    `json:"member"`
+	Epoch   uint64    `json:"epoch"`
+	Expires time.Time `json:"expires"`
 }
 
 func (t *Topic) loadGroups() error {
@@ -218,6 +267,12 @@ func (t *Topic) loadGroups() error {
 		}
 		t.groups[name] = offset
 	}
+	if t.leases == nil {
+		t.leases = make(map[string]lease)
+	}
+	for name, stored := range doc.Leases {
+		t.leases[name] = lease{member: stored.Member, epoch: stored.Epoch, expires: stored.Expires}
+	}
 	if corrected {
 		return t.saveGroupsLocked()
 	}
@@ -228,11 +283,188 @@ func (t *Topic) saveGroupsLocked() error {
 	if t.dir == "" {
 		return nil
 	}
-	data, err := json.Marshal(groupsDoc{Groups: t.groups})
+	var leases map[string]leaseDoc
+	if len(t.leases) > 0 {
+		leases = make(map[string]leaseDoc, len(t.leases))
+		for name, l := range t.leases {
+			leases[name] = leaseDoc{Member: l.member, Epoch: l.epoch, Expires: l.expires}
+		}
+	}
+	data, err := json.Marshal(groupsDoc{Groups: t.groups, Leases: leases})
 	if err != nil {
 		return err
 	}
 	return fsutil.WriteFileAtomic(filepath.Join(t.dir, groupsFile), data)
+}
+
+// A lease is one member's exclusive right to read and commit a group.
+// epoch grows each time the right passes to someone, including the same
+// member after the previous lease expired, so a member that woke up late
+// cannot commit over the one that replaced it.
+const (
+	defaultLeaseTTL = 30 * time.Second
+	minLeaseTTL     = time.Second
+	maxLeaseTTL     = 2 * time.Minute
+)
+
+type lease struct {
+	member  string
+	epoch   uint64
+	expires time.Time
+}
+
+// Lease is a group's lease as a caller sees it. Offset is where the group
+// will read next: the offset it committed, or the oldest record when it
+// committed none.
+type Lease struct {
+	Group   string
+	Member  string
+	Epoch   uint64
+	Offset  uint64
+	Lag     uint64
+	Expires time.Time
+}
+
+// AcquireLease gives member the group until ttl passes without a renewal.
+// The same member can renew it, and keeps the epoch. Anyone else is refused
+// with ErrLeaseHeld while the lease lasts. ttl zero means 30 seconds.
+//
+// The bool reports a renewal of a lease this member already held.
+func (t *Topic) AcquireLease(group, member string, ttl time.Duration) (Lease, bool, error) {
+	if !groupNameRE.MatchString(group) {
+		return Lease{}, false, fmt.Errorf("%w: a consumer group name has 1 to 100 characters: letters, digits, '.', '_' and '-'", ErrInvalidName)
+	}
+	if !groupNameRE.MatchString(member) {
+		return Lease{}, false, fmt.Errorf("%w: a member name has 1 to 100 characters: letters, digits, '.', '_' and '-'", ErrInvalidName)
+	}
+	if ttl == 0 {
+		ttl = defaultLeaseTTL
+	}
+	if ttl < minLeaseTTL || ttl > maxLeaseTTL {
+		return Lease{}, false, fmt.Errorf("%w: a lease lasts from %s to %s", ErrInvalidName, minLeaseTTL, maxLeaseTTL)
+	}
+
+	t.gmu.Lock()
+	defer t.gmu.Unlock()
+	if t.closed {
+		return Lease{}, false, ErrClosed
+	}
+	now := t.now()
+	cur, exists := t.leases[group]
+	held := exists && now.Before(cur.expires)
+	if held && cur.member != member {
+		return Lease{}, false, ErrLeaseHeld
+	}
+	if !exists && len(t.leases) >= t.maxGroups {
+		return Lease{}, false, ErrTooManyGroups
+	}
+
+	next := cur
+	renewed := held
+	if held {
+		next.expires = now.Add(ttl)
+	} else {
+		next.member = member
+		next.epoch = cur.epoch + 1
+		if next.epoch == 0 {
+			next.epoch = 1
+		}
+		next.expires = now.Add(ttl)
+	}
+	t.leases[group] = next
+	if err := t.saveGroupsLocked(); err != nil {
+		if exists {
+			t.leases[group] = cur
+		} else {
+			delete(t.leases, group)
+		}
+		return Lease{}, false, err
+	}
+	return t.leaseViewLocked(group, next), renewed, nil
+}
+
+// ReleaseLease gives the group up. It does nothing when the lease already
+// expired or this member does not hold it. The epoch is kept, so the next
+// member gets a newer one.
+func (t *Topic) ReleaseLease(group, member string, epoch uint64) error {
+	t.gmu.Lock()
+	defer t.gmu.Unlock()
+	if t.closed {
+		return ErrClosed
+	}
+	cur, exists := t.leases[group]
+	if !exists || !t.now().Before(cur.expires) {
+		return nil
+	}
+	if cur.member != member {
+		return ErrLeaseHeld
+	}
+	if cur.epoch != epoch {
+		return ErrStaleLease
+	}
+	// Keep the epoch and drop the expiry, so the next acquire moves on.
+	released := cur
+	released.expires = time.Time{}
+	t.leases[group] = released
+	if err := t.saveGroupsLocked(); err != nil {
+		t.leases[group] = cur
+		return err
+	}
+	return nil
+}
+
+// CheckLease reports whether member may use the group. With no live lease
+// anyone may, which is how a group works until somebody takes one.
+func (t *Topic) CheckLease(group, member string, epoch uint64) error {
+	t.gmu.Lock()
+	defer t.gmu.Unlock()
+	if t.closed {
+		return ErrClosed
+	}
+	return t.checkLeaseLocked(group, member, epoch, t.now())
+}
+
+func (t *Topic) checkLeaseLocked(group, member string, epoch uint64, now time.Time) error {
+	cur, held := t.liveLeaseLocked(group, now)
+	if !held {
+		return nil
+	}
+	if member != cur.member {
+		return ErrLeaseHeld
+	}
+	if epoch != cur.epoch {
+		return ErrStaleLease
+	}
+	return nil
+}
+
+func (t *Topic) liveLeaseLocked(group string, now time.Time) (lease, bool) {
+	cur, ok := t.leases[group]
+	if !ok || !now.Before(cur.expires) {
+		return lease{}, false
+	}
+	return cur, true
+}
+
+func (t *Topic) heldLocked(group string, now time.Time) (held bool, member string, epoch uint64, expires time.Time) {
+	cur, ok := t.liveLeaseLocked(group, now)
+	if !ok {
+		return false, "", 0, time.Time{}
+	}
+	return true, cur.member, cur.epoch, cur.expires
+}
+
+func (t *Topic) leaseViewLocked(group string, cur lease) Lease {
+	offset, committed := t.groups[group]
+	st := t.log.Stats()
+	if !committed {
+		offset = st.LowestOffset
+	}
+	info := t.groupInfo(group, offset, st)
+	return Lease{
+		Group: group, Member: cur.member, Epoch: cur.epoch,
+		Offset: info.Offset, Lag: info.Lag, Expires: cur.expires,
+	}
 }
 
 func (t *Topic) close() error {

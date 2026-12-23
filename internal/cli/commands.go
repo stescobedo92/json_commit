@@ -10,6 +10,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/stescobedo92/json_commit/client"
 )
@@ -243,6 +244,8 @@ func (a *App) tail(ctx context.Context, args []string) error {
 	cf := addClientFlags(fs)
 	from := fs.String("from", "", `where to start: an offset, "earliest" or "latest" (default: where --group left off, or "latest")`)
 	group := fs.String("group", "", "consumer group: its offset is committed as records are printed, and the next tail with the same group continues from there")
+	member := fs.String("member", "", "hold the group exclusively under this name, and renew the lease until the command stops")
+	leaseTTL := fs.Duration("lease-ttl", 30*time.Second, "how long the lease lasts without a renewal; the command renews it sooner")
 	asJSON := fs.Bool("json", false, "print whole records as JSON instead of only their values")
 	if err := a.parse(fs, args); err != nil {
 		return err
@@ -250,12 +253,15 @@ func (a *App) tail(ctx context.Context, args []string) error {
 	if fs.NArg() > 0 {
 		return usagef("unexpected argument %q", fs.Arg(0))
 	}
+	if *member != "" && *group == "" {
+		return usagef("--member needs --group")
+	}
 	c, err := cf.client()
 	if err != nil {
 		return err
 	}
 
-	err = c.Tail(ctx, client.TailOptions{From: *from, Group: *group}, func(rec client.Record) error {
+	err = c.Tail(ctx, client.TailOptions{From: *from, Group: *group, Member: *member, LeaseTTL: *leaseTTL}, func(rec client.Record) error {
 		return printRecord(a.Stdout, rec, *asJSON)
 	})
 	if ctx.Err() != nil {
