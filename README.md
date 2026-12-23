@@ -13,8 +13,14 @@ It is one static binary with no dependencies outside the Go standard library. Th
 - **Consumer groups**: a group commits the offset it has processed and continues from there later. A lease keeps a single member reading the group.
 - **Idempotent writes**: with an `Idempotency-Key`, a request that is retried stores its records once. The key is kept on disk until it expires.
 - **Storage on disk**: append-only segment files with checksums and an index. After a crash the log is recovered when the server starts. Without a data directory everything stays in memory.
-- **Retention**: keep the newest records by count, by size or by age.
-- **Backup**: export a topic as JSON Lines and import it again.
+- **Retention**: keep the newest records by count, by size or by age, for the whole server or for one topic.
+- **Compaction**: keep the newest record of each key. Older copies stay at their offsets as tombstones and disappear from range reads.
+- **Dead letter**: a group can reject its next record. The copy goes to `<topic>.dlq` and the group moves on.
+- **Filters**: a read or a tail can ask for one key, a key prefix, or one header.
+- **Partitions**: a topic can hold several logs. A key always lands on the same one.
+- **Webhooks**: a subscription receives new records at a URL.
+- **Backup**: export a topic as JSON Lines, or download a tar that keeps offsets, groups and idempotency keys.
+- **A replica**: one process can copy another and stay read-only until it is promoted.
 - **Access control**: API keys that may read and write, keys that may only read, and a rate limit per client.
 - **Operations**: health and readiness checks, Prometheus metrics, structured logs and an orderly shutdown.
 - **A described API**: the server publishes its own OpenAPI document at `/openapi.json`.
@@ -261,12 +267,18 @@ cat events.txt | json_commit produce            # one record per line
 json_commit produce --topic orders --key order-42 --header kind=created "paid"
 
 json_commit read --from 10 --limit 5            # values only
+json_commit read --key acct-1 --json             # only that key
 json_commit read --json 3                       # the whole record at offset 3
 json_commit tail --group billing                # follow, and remember the position
 json_commit tail --group billing --member billing-1   # one reader at a time
+json_commit nack --group billing --reason "bad payload"
+json_commit consumers
+json_commit consumers commit --group billing --offset 4
+json_commit consumers reset --group billing
 
 json_commit info --topic orders
 json_commit topics create orders
+json_commit snapshot --topic orders > orders.tar
 json_commit export --topic orders > orders.jsonl
 json_commit import --topic orders-copy < orders.jsonl
 json_commit health
@@ -355,7 +367,11 @@ curl -H "Authorization: Bearer read-secret" http://localhost:8080/records
 
 A read-only key can use the `GET` operations. Prefer the environment variables to the flags: the arguments of a process are visible to other users of the machine.
 
-The server speaks plain HTTP. To use it over a network you do not control, put it behind a proxy that adds TLS. Behind a proxy, the rate limit sees every client as the proxy, so limit requests in the proxy instead.
+`--tls-cert` and `--tls-key` make the process serve HTTPS. Without them it speaks plain HTTP, and a proxy can terminate TLS instead.
+
+Behind a proxy, pass the proxy's address or CIDR in `--trusted-proxies`. The rate limit then uses the client in `X-Forwarded-For`. Without that list, every client looks like the proxy.
+
+`--cors-origin` sets `Access-Control-Allow-Origin` and answers `OPTIONS`. `*` allows any origin.
 
 ## 📊 Operations
 
@@ -376,6 +392,12 @@ Pushing a tag such as `v1.2.0` builds the binaries for Linux, macOS and Windows 
 
 ## Limits
 
-- It is a single server. There is no replication: the durability of a topic is the durability of its disk.
+- A replica copies one primary. It does not elect a leader, and the offsets match only while the replica has not missed records the primary already deleted.
 - A crash in the moment between storing a record and storing its idempotency key can forget that key. A restart by itself does not.
-- A stream cannot send an API key from a browser's `EventSource`, which does not allow custom headers. Use long polling there.
+- A browser's `EventSource` cannot set `Authorization`. Pass the API key as `access_token` on `/records/stream`.
+- Compaction keeps the old offset and replaces the value with a tombstone. It does not give that space back until the segment is rewritten, which it is, when compact runs.
+- `since` uses the timestamp stored with every record, so a time lookup does not scan values. With `--index-stride` above 1 the lookup scans from the previous index entry.
+
+## Clients
+
+`clients/python/json_commit.py` and `clients/typescript/src/index.ts` speak the HTTP API described by `/openapi.json`: produce, conditional append, read, filter, latest-by-key, nack, lease and commit.

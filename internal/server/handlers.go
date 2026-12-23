@@ -60,7 +60,8 @@ func statusOf(err error) int {
 		errors.Is(err, broker.ErrTooManyGroups),
 		errors.Is(err, commitlog.ErrConditionNotMet),
 		errors.Is(err, broker.ErrLeaseHeld),
-		errors.Is(err, broker.ErrStaleLease):
+		errors.Is(err, broker.ErrStaleLease),
+		errors.Is(err, broker.ErrNothingToNack):
 		return http.StatusConflict
 	case errors.Is(err, commitlog.ErrRecordTooLarge):
 		return http.StatusRequestEntityTooLarge
@@ -228,6 +229,13 @@ func (s *Server) handleProduceBatch(w http.ResponseWriter, r *http.Request) {
 // produce appends the records as one batch and answers with what response
 // builds from the offset of the first one.
 func (s *Server) produce(w http.ResponseWriter, r *http.Request, body []byte, records []record, guard writeCondition, response func(first uint64) any) {
+	if s.refuseReplica(w) {
+		return
+	}
+	if !s.acquireAppend(w) {
+		return
+	}
+	defer s.releaseAppend()
 	key := r.Header.Get("Idempotency-Key")
 	if len(key) > 255 {
 		respondWithError(w, http.StatusBadRequest, "Invalid 'Idempotency-Key' header: it has more than 255 characters")
@@ -265,6 +273,7 @@ func (s *Server) produce(w http.ResponseWriter, r *http.Request, body []byte, re
 	}
 	s.metrics.appended.With(topic.Name()).Add(uint64(len(records)))
 	s.metrics.appendedBytes.With(topic.Name()).Add(size)
+	s.audit(r, topic.Name(), first, len(records))
 	respondWithJSON(w, http.StatusCreated, response(first))
 }
 
@@ -333,12 +342,20 @@ func (s *Server) handleReadRange(w http.ResponseWriter, r *http.Request) {
 		respondWithError(w, http.StatusBadRequest, problem)
 		return
 	}
+	filter, problem := parseFilter(q)
+	if problem != "" {
+		respondWithError(w, http.StatusBadRequest, problem)
+		return
+	}
 	if !s.guardGroup(w, r, topic) {
 		return
 	}
 
-	l := topic.Log()
-	records, next, err := l.ReadRange(from, limit, rangeBytes)
+	l, ok := s.logPart(w, r, topic)
+	if !ok {
+		return
+	}
+	records, next, err := readFiltered(l, from, limit, filter)
 	if err == nil && len(records) == 0 && wait > 0 {
 		// Nothing yet: hold the request until a record arrives.
 		http.NewResponseController(w).SetWriteDeadline(time.Now().Add(wait + 30*time.Second))
@@ -349,7 +366,7 @@ func (s *Server) handleReadRange(w http.ResponseWriter, r *http.Request) {
 		cancel()
 		switch {
 		case werr == nil:
-			records, next, err = l.ReadRange(next, limit, rangeBytes)
+			records, next, err = readFiltered(l, next, limit, filter)
 		case errors.Is(werr, commitlog.ErrClosed):
 			err = werr
 		}
@@ -372,6 +389,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.guardGroup(w, r, topic) {
+		return
+	}
+	filter, problem := parseFilter(r.URL.Query())
+	if problem != "" {
+		respondWithError(w, http.StatusBadRequest, problem)
 		return
 	}
 	var from uint64
@@ -410,7 +432,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	defer context.AfterFunc(s.stopCtx, cancel)()
 
-	l := topic.Log()
+	l, ok := s.logPart(w, r, topic)
+	if !ok {
+		return
+	}
 	var buf bytes.Buffer
 	for {
 		if err := groupLease(r, topic); err != nil {
@@ -424,6 +449,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		if len(records) > 0 {
 			buf.Reset()
 			for i := range records {
+				if filter.active() && !filter.match(records[i]) {
+					continue
+				}
 				data, err := json.Marshal(&records[i])
 				if err != nil {
 					return
@@ -672,6 +700,9 @@ func topicInfo(t *broker.Topic) TopicInfo {
 		Segments:     st.Segments,
 		Persistent:   t.Log().Persistent(),
 	}
+	if n := t.Partitions(); n > 1 {
+		info.Partitions = n
+	}
 	if st.Records > 0 {
 		highest := st.NextOffset - 1
 		info.HighestOffset = &highest
@@ -703,7 +734,16 @@ func (s *Server) handleCreateTopic(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.readJSON(w, r, &req); !ok {
 		return
 	}
-	topic, err := s.broker.CreateTopic(req.Name)
+	opt := broker.TopicOptions{Partitions: req.Partitions, Compact: req.Compact}
+	if req.Retention != nil {
+		age, err := time.ParseDuration(req.Retention.MaxAge)
+		if req.Retention.MaxAge != "" && err != nil {
+			respondWithError(w, http.StatusBadRequest, `Invalid 'retention.max_age': use a duration such as "24h"`)
+			return
+		}
+		opt.Retention = commitlog.Retention{MaxRecords: req.Retention.MaxRecords, MaxBytes: req.Retention.MaxBytes, MaxAge: age}
+	}
+	topic, err := s.broker.CreateTopicWith(req.Name, opt)
 	if err != nil {
 		s.fail(w, r, err)
 		return

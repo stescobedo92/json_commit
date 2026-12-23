@@ -14,6 +14,7 @@ var pathParamDocs = map[string]paramDoc{
 	"topic":  {"topic", "path", "string", "Name of the topic."},
 	"offset": {"offset", "path", "integer", "Offset of the record."},
 	"group":  {"group", "path", "string", "Name of the consumer group: 1 to 100 letters, digits, '.', '_' and '-'."},
+	"id":     {"id", "path", "string", "Identifier of the subscription."},
 }
 
 // buildSpec writes the OpenAPI document for the routes.
@@ -224,8 +225,13 @@ func schemas() map[string]any {
 			"last_timestamp":  nullable(prop("string", "date-time", "")),
 			"persistent":      prop("boolean", "", "Whether the topic is stored on disk."),
 		}),
-		"TopicList":          object([]string{"topics"}, map[string]any{"topics": array(ref("Topic"))}),
-		"CreateTopicRequest": object([]string{"name"}, map[string]any{"name": prop("string", "", "")}),
+		"TopicList": object([]string{"topics"}, map[string]any{"topics": array(ref("Topic"))}),
+		"CreateTopicRequest": object([]string{"name"}, map[string]any{
+			"name":       prop("string", "", ""),
+			"partitions": prop("integer", "", "Independent logs inside the topic. The default is 1. A key always goes to the same one."),
+			"compact":    prop("boolean", "", "Keep only the newest record of each key."),
+			"retention":  ref("Retention"),
+		}),
 		"Consumer": object([]string{"group", "offset", "lag"}, map[string]any{
 			"group":         prop("string", "", ""),
 			"offset":        prop("integer", "int64", "The next offset the group will read."),
@@ -265,6 +271,27 @@ func schemas() map[string]any {
 			"openapi": prop("string", "", "Path of the OpenAPI document."),
 		}),
 		"Error": object([]string{"error"}, map[string]any{"error": prop("string", "", "What went wrong.")}),
+		"NackRequest": object(nil, map[string]any{
+			"member": prop("string", "", "Member that holds the lease, when the group has one."),
+			"epoch":  prop("integer", "int64", "Epoch of that lease."),
+			"reason": prop("string", "", "Why the record was rejected. Stored on the copy."),
+		}),
+		"NackResponse":    object([]string{"dlq_offset"}, map[string]any{"dlq_offset": prop("integer", "int64", "Offset of the copy in the dead-letter topic.")}),
+		"CompactResponse": object([]string{"compacted"}, map[string]any{"compacted": prop("integer", "", "Records reduced to a tombstone.")}),
+		"Retention": object(nil, map[string]any{
+			"max_records": prop("integer", "", "Keep at most this many records. 0 keeps them all."),
+			"max_bytes":   prop("integer", "int64", "Keep at most this many bytes."),
+			"max_age":     prop("string", "", "Delete records older than this, such as 24h."),
+		}),
+		"SubscribeRequest": object([]string{"url"}, map[string]any{"url": prop("string", "", "Where each batch of new records is posted.")}),
+		"Subscription": object([]string{"id", "url", "offset"}, map[string]any{
+			"id":       prop("string", "", ""),
+			"url":      prop("string", "", ""),
+			"offset":   prop("integer", "int64", "The next record the subscription will deliver."),
+			"failures": prop("integer", "", "Deliveries in a row that failed."),
+			"error":    prop("string", "", "The last delivery error."),
+		}),
+		"SubscriptionList": object([]string{"subscriptions"}, map[string]any{"subscriptions": array(ref("Subscription"))}),
 	}
 }
 

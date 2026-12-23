@@ -39,6 +39,15 @@ type serveConfig struct {
 	rateLimit      float64
 	rateBurst      int
 
+	corsOrigin     string
+	trustedProxies string
+	maxAppends     int
+	replicaOf      string
+	tlsCert        string
+	tlsKey         string
+	indexStride    int
+	compress       bool
+
 	shutdownTimeout time.Duration
 	logLevel        string
 	logFormat       string
@@ -164,6 +173,14 @@ func (a *App) parseServeFlags(args []string) (*serveConfig, error) {
 	fs.StringVar(&cfg.readAPIKeyList, "read-api-keys", "", "comma-separated keys that may only read")
 	fs.Float64Var(&cfg.rateLimit, "rate-limit", 0, "requests per second allowed to each client address; 0 sets no limit")
 	fs.IntVar(&cfg.rateBurst, "rate-burst", 0, "requests a client may make at once; 0 means one second's worth")
+	fs.StringVar(&cfg.corsOrigin, "cors-origin", "", `value of Access-Control-Allow-Origin; "*" allows any origin`)
+	fs.StringVar(&cfg.trustedProxies, "trusted-proxies", "", "comma-separated addresses or CIDRs whose X-Forwarded-For is trusted")
+	fs.IntVar(&cfg.maxAppends, "max-appends", 0, "how many appends may run at once; further ones answer 429. 0 sets no limit")
+	fs.StringVar(&cfg.replicaOf, "replica-of", "", "copy records from this server URL and refuse writes until POST /cluster/promote")
+	fs.StringVar(&cfg.tlsCert, "tls-cert", "", "certificate file for HTTPS")
+	fs.StringVar(&cfg.tlsKey, "tls-key", "", "private key file for HTTPS")
+	fs.IntVar(&cfg.indexStride, "index-stride", 1, "records per in-memory index entry of a sealed segment; 1 keeps one entry per record")
+	fs.BoolVar(&cfg.compress, "compress", false, "gzip a segment once it will receive no more records")
 	fs.DurationVar(&cfg.shutdownTimeout, "shutdown-timeout", 15*time.Second, "how long to wait for requests in progress when stopping")
 	fs.StringVar(&cfg.logLevel, "log-level", "info", "debug, info, warn or error")
 	fs.StringVar(&cfg.logFormat, "log-format", "text", "text or json")
@@ -181,8 +198,10 @@ func (a *App) parseServeFlags(args []string) (*serveConfig, error) {
 		return nil, usagef("--idempotency-ttl cannot be negative")
 	case cfg.shutdownTimeout < 0:
 		return nil, usagef("--shutdown-timeout cannot be negative")
-	case cfg.rateLimit < 0 || cfg.rateBurst < 0:
-		return nil, usagef("--rate-limit and --rate-burst cannot be negative")
+	case cfg.rateLimit < 0 || cfg.rateBurst < 0 || cfg.maxAppends < 0 || cfg.indexStride < 1:
+		return nil, usagef("--rate-limit, --rate-burst and --max-appends cannot be negative, and --index-stride must be at least 1")
+	case (cfg.tlsCert == "") != (cfg.tlsKey == ""):
+		return nil, usagef("--tls-cert and --tls-key are set together")
 	case cfg.maxRecordBytes <= 0 || cfg.maxBodyBytes <= 0 || cfg.segmentBytes <= 0:
 		return nil, usagef("--max-record-bytes, --max-body-bytes and --segment-bytes must be greater than 0")
 	case cfg.maxRecordBytes > commitlog.MaxRecordBytesLimit:
@@ -223,6 +242,8 @@ func (a *App) serve(ctx context.Context, args []string) error {
 			SegmentMaxBytes: int64(cfg.segmentBytes),
 			MaxRecordBytes:  int(cfg.maxRecordBytes),
 			SyncOnAppend:    cfg.fsync.always,
+			IndexStride:     cfg.indexStride,
+			CompressSealed:  cfg.compress,
 			Retention: commitlog.Retention{
 				MaxRecords: cfg.retentionRecords,
 				MaxBytes:   int64(cfg.retentionBytes),
@@ -239,15 +260,19 @@ func (a *App) serve(ctx context.Context, args []string) error {
 	}
 
 	srv := server.NewHTTPServer(cfg.addr, server.Config{
-		Broker:         b,
-		Logger:         logger,
-		APIKeys:        cfg.apiKeys(),
-		ReadAPIKeys:    cfg.readAPIKeys(),
-		RateLimit:      cfg.rateLimit,
-		RateBurst:      cfg.rateBurst,
-		MaxBodyBytes:   int64(cfg.maxBodyBytes),
-		MaxRecordBytes: int(cfg.maxRecordBytes),
-		Version:        Version,
+		Broker:             b,
+		Logger:             logger,
+		APIKeys:            cfg.apiKeys(),
+		ReadAPIKeys:        cfg.readAPIKeys(),
+		RateLimit:          cfg.rateLimit,
+		RateBurst:          cfg.rateBurst,
+		MaxBodyBytes:       int64(cfg.maxBodyBytes),
+		MaxRecordBytes:     int(cfg.maxRecordBytes),
+		Version:            Version,
+		CORSOrigin:         cfg.corsOrigin,
+		TrustedProxies:     splitList(cfg.trustedProxies),
+		MaxInFlightAppends: cfg.maxAppends,
+		ReplicaOf:          cfg.replicaOf,
 	})
 	ln, err := net.Listen("tcp", cfg.addr)
 	if err != nil {
@@ -270,7 +295,13 @@ func (a *App) serve(ctx context.Context, args []string) error {
 	}
 
 	served := make(chan error, 1)
-	go func() { served <- srv.Serve(ln) }()
+	go func() {
+		if cfg.tlsCert != "" {
+			served <- srv.ServeTLS(ln, cfg.tlsCert, cfg.tlsKey)
+			return
+		}
+		served <- srv.Serve(ln)
+	}()
 
 	select {
 	case err := <-served:

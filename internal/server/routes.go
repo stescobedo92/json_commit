@@ -167,6 +167,55 @@ func (s *Server) routes() []route {
 			ok:     respDoc{status: 204, desc: "The lease was released, or it had already expired."},
 			errors: []int{400, 404, 409},
 		}},
+		{method: "POST", path: "/consumers/{group}/nack", scoped: true, handler: s.handleNack, doc: opDoc{
+			id: "nack", tag: "consumers", summary: "Reject the next record of a group",
+			desc:   "Copies the record the group would read next into <topic>.dlq and advances the group past it.",
+			body:   &bodyDoc{schema: "NackRequest"},
+			ok:     respDoc{status: 200, desc: "The record was copied.", schema: "NackResponse"},
+			errors: []int{400, 404, 409},
+		}},
+		{method: "GET", path: "/records/latest", scoped: true, handler: s.handleLatest, doc: opDoc{
+			id: "latest", tag: "records", summary: "Read the newest record of a key",
+			params: []paramDoc{{"key", "query", "string", "The key to look up."}},
+			ok:     respDoc{status: 200, desc: "The record.", schema: "ConsumeResponse"},
+			errors: []int{400, 404},
+		}},
+		{method: "POST", path: "/compact", scoped: true, handler: s.handleCompact, doc: opDoc{
+			id: "compact", tag: "topics", summary: "Keep only the newest record of each key",
+			ok:     respDoc{status: 200, desc: "How many records were reduced.", schema: "CompactResponse"},
+			errors: []int{404, 409},
+		}},
+		{method: "GET", path: "/snapshot", scoped: true, handler: s.handleSnapshot, doc: opDoc{
+			id: "snapshot", tag: "topics", summary: "Download a consistent copy of a topic",
+			ok:     respDoc{status: 200, desc: "A tar archive of the topic directory.", contentType: "application/x-tar"},
+			errors: []int{404},
+		}},
+		{method: "POST", path: "/restore", scoped: true, handler: s.handleRestore, doc: opDoc{
+			id: "restore", tag: "topics", summary: "Replace a topic with a snapshot",
+			body:   &bodyDoc{contentType: "application/x-tar", desc: "A tar archive produced by the snapshot operation."},
+			ok:     respDoc{status: 204, desc: "The topic was replaced."},
+			errors: []int{400, 404, 409},
+		}},
+		{method: "GET", path: "/subscriptions", scoped: true, handler: s.handleSubscriptions, doc: opDoc{
+			id: "listSubscriptions", tag: "topics", summary: "List webhook subscriptions",
+			ok: respDoc{status: 200, desc: "The subscriptions.", schema: "SubscriptionList"},
+		}},
+		{method: "POST", path: "/subscriptions", scoped: true, handler: s.handleSubscribe, doc: opDoc{
+			id: "subscribe", tag: "topics", summary: "Deliver new records to a URL",
+			body:   &bodyDoc{schema: "SubscribeRequest"},
+			ok:     respDoc{status: 201, desc: "The subscription.", schema: "Subscription"},
+			errors: []int{400, 404, 409},
+		}},
+		{method: "DELETE", path: "/subscriptions/{id}", scoped: true, handler: s.handleUnsubscribe, doc: opDoc{
+			id: "unsubscribe", tag: "topics", summary: "Remove a webhook subscription",
+			ok:     respDoc{status: 204, desc: "The subscription was removed."},
+			errors: []int{404},
+		}},
+		{method: "POST", path: "/cluster/promote", handler: s.handlePromote, doc: opDoc{
+			id: "promote", tag: "operations", summary: "Stop replicating and accept writes",
+			ok:     respDoc{status: 200, desc: "The server now accepts writes.", schema: "Status"},
+			errors: []int{409},
+		}},
 		{method: "DELETE", path: "/consumers/{group}/offset", scoped: true, handler: s.handleDeleteOffset, doc: opDoc{
 			id: "deleteConsumerOffset", tag: "consumers", summary: "Forget a consumer group",
 			ok:     respDoc{status: 204, desc: "The group was removed."},

@@ -200,6 +200,9 @@ func (a *App) read(ctx context.Context, args []string) error {
 	cf := addClientFlags(fs)
 	from := fs.String("from", "", `where to start: an offset, "earliest" or "latest" (default "earliest")`)
 	limit := fs.Int("limit", 100, "maximum number of records, up to 1000")
+	key := fs.String("key", "", "print only records with this key")
+	keyPrefix := fs.String("key-prefix", "", "print only records whose key starts with this")
+	header := fs.String("header", "", "print only records with this header, as name=value")
 	asJSON := fs.Bool("json", false, "print whole records as JSON instead of only their values")
 	if err := a.parse(fs, args); err != nil {
 		return err
@@ -227,7 +230,7 @@ func (a *App) read(ctx context.Context, args []string) error {
 		}
 		return printRecord(a.Stdout, rec, *asJSON)
 	}
-	records, _, err := c.ReadRange(ctx, client.ReadOptions{From: *from, Limit: *limit})
+	records, _, err := c.ReadRange(ctx, client.ReadOptions{From: *from, Limit: *limit, Key: *key, KeyPrefix: *keyPrefix, Header: *header})
 	if err != nil {
 		return err
 	}
@@ -246,6 +249,9 @@ func (a *App) tail(ctx context.Context, args []string) error {
 	group := fs.String("group", "", "consumer group: its offset is committed as records are printed, and the next tail with the same group continues from there")
 	member := fs.String("member", "", "hold the group exclusively under this name, and renew the lease until the command stops")
 	leaseTTL := fs.Duration("lease-ttl", 30*time.Second, "how long the lease lasts without a renewal; the command renews it sooner")
+	key := fs.String("key", "", "print only records with this key")
+	keyPrefix := fs.String("key-prefix", "", "print only records whose key starts with this")
+	header := fs.String("header", "", "print only records with this header, as name=value")
 	asJSON := fs.Bool("json", false, "print whole records as JSON instead of only their values")
 	if err := a.parse(fs, args); err != nil {
 		return err
@@ -261,7 +267,7 @@ func (a *App) tail(ctx context.Context, args []string) error {
 		return err
 	}
 
-	err = c.Tail(ctx, client.TailOptions{From: *from, Group: *group, Member: *member, LeaseTTL: *leaseTTL}, func(rec client.Record) error {
+	err = c.Tail(ctx, client.TailOptions{From: *from, Group: *group, Member: *member, LeaseTTL: *leaseTTL, Key: *key, KeyPrefix: *keyPrefix, Header: *header}, func(rec client.Record) error {
 		return printRecord(a.Stdout, rec, *asJSON)
 	})
 	if ctx.Err() != nil {
@@ -356,6 +362,107 @@ func (a *App) importRecords(ctx context.Context, args []string) error {
 	}
 	_, err = fmt.Fprintf(a.Stdout, "imported %d records\n", imported)
 	return err
+}
+
+func (a *App) consumers(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "commit" {
+		return a.commitGroup(ctx, args[1:])
+	}
+	if len(args) > 0 && args[0] == "reset" {
+		return a.resetGroup(ctx, args[1:])
+	}
+	fs := a.flagSet("consumers", "consumers [flags]\n\nLists the consumer groups of a topic.\n\n  consumers commit --group NAME --offset N\n  consumers reset --group NAME")
+	cf := addClientFlags(fs)
+	if err := a.parse(fs, args); err != nil {
+		return err
+	}
+	c, err := cf.client()
+	if err != nil {
+		return err
+	}
+	groups, err := c.Consumers(ctx)
+	if err != nil {
+		return err
+	}
+	for _, g := range groups {
+		if _, err := fmt.Fprintf(a.Stdout, "%s %d lag %d\n", g.Name, g.Offset, g.Lag); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *App) commitGroup(ctx context.Context, args []string) error {
+	fs := a.flagSet("consumers commit", "consumers commit [flags]")
+	cf := addClientFlags(fs)
+	group := fs.String("group", "", "consumer group")
+	offset := fs.Uint64("offset", 0, "next offset the group will read")
+	if err := a.parse(fs, args); err != nil {
+		return err
+	}
+	if *group == "" {
+		return usagef("--group is required")
+	}
+	c, err := cf.client()
+	if err != nil {
+		return err
+	}
+	return c.Commit(ctx, *group, *offset)
+}
+
+func (a *App) resetGroup(ctx context.Context, args []string) error {
+	fs := a.flagSet("consumers reset", "consumers reset [flags]")
+	cf := addClientFlags(fs)
+	group := fs.String("group", "", "consumer group to forget")
+	if err := a.parse(fs, args); err != nil {
+		return err
+	}
+	if *group == "" {
+		return usagef("--group is required")
+	}
+	c, err := cf.client()
+	if err != nil {
+		return err
+	}
+	return c.ResetGroup(ctx, *group)
+}
+
+func (a *App) nack(ctx context.Context, args []string) error {
+	fs := a.flagSet("nack", "nack [flags]\n\nCopies the next record of a consumer group into <topic>.dlq and advances the group.")
+	cf := addClientFlags(fs)
+	group := fs.String("group", "", "consumer group")
+	member := fs.String("member", "", "member that holds the group's lease")
+	epoch := fs.Uint64("epoch", 0, "epoch of that lease")
+	reason := fs.String("reason", "", "why the record was rejected")
+	if err := a.parse(fs, args); err != nil {
+		return err
+	}
+	if *group == "" {
+		return usagef("--group is required")
+	}
+	c, err := cf.client()
+	if err != nil {
+		return err
+	}
+	off, err := c.Nack(ctx, *group, *member, *epoch, *reason)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(a.Stdout, off)
+	return err
+}
+
+func (a *App) snapshot(ctx context.Context, args []string) error {
+	fs := a.flagSet("snapshot", "snapshot [flags]\n\nWrites a consistent tar of a topic to standard output.")
+	cf := addClientFlags(fs)
+	if err := a.parse(fs, args); err != nil {
+		return err
+	}
+	c, err := cf.client()
+	if err != nil {
+		return err
+	}
+	return c.Snapshot(ctx, a.Stdout)
 }
 
 func (a *App) health(ctx context.Context, args []string) error {

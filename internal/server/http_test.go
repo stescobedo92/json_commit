@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -830,6 +831,113 @@ func TestOneMemberHoldsTheGroup(t *testing.T) {
 	e.do("POST", "/consumers/billing/lease", `{"ttl":"1s"}`).wantError(http.StatusBadRequest, "missing 'member'")
 	e.do("POST", "/consumers/billing/lease", `{"member":"w2","ttl":"nope"}`).
 		wantError(http.StatusBadRequest, "invalid name: ttl must be a duration such as 30s")
+}
+
+func TestFilterLatestNackAndCORS(t *testing.T) {
+	e := newEnv(t)
+	e.do("POST", "/records", fmt.Sprintf(`{"record":{"key":"acct","headers":{"kind":"created"},"value":%q}}`, b64("one"))).wantStatus(http.StatusCreated)
+	e.do("POST", "/records", fmt.Sprintf(`{"record":{"key":"other","value":%q}}`, b64("two"))).wantStatus(http.StatusCreated)
+
+	var page struct {
+		Records []wireRecord `json:"records"`
+	}
+	e.do("GET", "/records?key=acct", "").wantStatus(http.StatusOK).decode(&page)
+	if len(page.Records) != 1 || page.Records[0].Key != "acct" {
+		t.Fatalf("filter = %+v", page.Records)
+	}
+	e.do("GET", "/records?header=kind=created", "").wantStatus(http.StatusOK).decode(&page)
+	if len(page.Records) != 1 {
+		t.Fatalf("header filter returned %d records", len(page.Records))
+	}
+	var one struct {
+		Record wireRecord `json:"record"`
+	}
+	e.do("GET", "/records/latest?key=acct", "").wantStatus(http.StatusOK).decode(&one)
+	if one.Record.Key != "acct" {
+		t.Fatalf("latest = %+v", one.Record)
+	}
+
+	var nack struct {
+		Offset uint64 `json:"dlq_offset"`
+	}
+	e.do("POST", "/consumers/billing/nack", `{"reason":"nope"}`).wantStatus(http.StatusOK).decode(&nack)
+	if nack.Offset != 0 {
+		t.Fatalf("dlq offset = %d", nack.Offset)
+	}
+
+	e.srv.cfg.CORSOrigin = "*"
+	opt := e.do("OPTIONS", "/records", "")
+	opt.wantStatus(http.StatusNoContent)
+	if got := opt.header.Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("CORS origin = %q", got)
+	}
+}
+
+func TestTrustedProxyUsesForwardedFor(t *testing.T) {
+	e := newEnv(t)
+	e.srv.proxies = parseProxies([]string{"127.0.0.1"})
+	e.srv.limiter = newRateLimiter(1, 1, e.clock.Now)
+	e.do("GET", "/records", "", "X-Forwarded-For", "203.0.113.5").wantStatus(http.StatusOK)
+	e.do("GET", "/records", "", "X-Forwarded-For", "203.0.113.5").wantStatus(http.StatusTooManyRequests)
+	e.do("GET", "/records", "", "X-Forwarded-For", "203.0.113.9").wantStatus(http.StatusOK)
+}
+
+func TestAccessTokenAuthorizesTheStream(t *testing.T) {
+	e := newEnv(t, func(cfg *Config, _ *broker.Config) { cfg.APIKeys = []string{"secret"} })
+	e.do("HEAD", "/records/stream", "").wantStatus(http.StatusUnauthorized)
+	e.do("HEAD", "/records/stream?access_token=secret", "").wantStatus(http.StatusOK)
+}
+
+func TestBackpressureRejectsAFullServer(t *testing.T) {
+	e := newEnv(t)
+	e.srv.appends = make(chan struct{}, 1)
+	e.srv.appends <- struct{}{}
+	e.do("POST", "/records", recordBody("a")).wantError(http.StatusTooManyRequests, "the server is busy writing to disk")
+	<-e.srv.appends
+	e.do("POST", "/records", recordBody("a")).wantStatus(http.StatusCreated)
+}
+
+func TestReplicaCopiesThenPromotes(t *testing.T) {
+	primary := newEnv(t)
+	primary.produce("/records", "from-primary")
+	copy, err := broker.Open(broker.Config{AutoCreateTopics: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { copy.Close() })
+	follower := New(Config{Broker: copy})
+	t.Cleanup(follower.BeginShutdown)
+	follower.replica = newReplica(primary.url, copy, follower.logger)
+	follower.replica.once(context.Background())
+	rec, err := copy.Topics()[0].Log().Read(0)
+	if err != nil || string(rec.Value) != "from-primary" {
+		t.Fatalf("copied record = %q, %v", rec.Value, err)
+	}
+	req, _ := http.NewRequest(http.MethodPost, followerURL(t, follower)+"/records", strings.NewReader(recordBody("no")))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("write to replica = %d, want 409", resp.StatusCode)
+	}
+	promote, _ := http.NewRequest(http.MethodPost, followerURL(t, follower)+"/cluster/promote", nil)
+	resp, err = http.DefaultClient.Do(promote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("promote = %d", resp.StatusCode)
+	}
+}
+
+func followerURL(t *testing.T, s *Server) string {
+	t.Helper()
+	hs := httptest.NewServer(s)
+	t.Cleanup(hs.Close)
+	return hs.URL
 }
 
 func TestConditionalAppend(t *testing.T) {

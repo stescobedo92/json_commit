@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"log/slog"
 	"math"
-	"net"
 	"net/http"
 	"regexp"
 	"runtime/debug"
@@ -27,6 +26,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rw := &responseWriter{ResponseWriter: w}
 	id := requestID(r)
 	rw.Header().Set("X-Request-Id", id)
+	if s.cfg.CORSOrigin != "" {
+		rw.Header().Set("Access-Control-Allow-Origin", s.cfg.CORSOrigin)
+		rw.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, X-API-Key, X-Request-Id, Last-Event-ID")
+		rw.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, HEAD, OPTIONS")
+		rw.Header().Set("Access-Control-Expose-Headers", "X-Request-Id, Idempotent-Replayed, Retry-After")
+		if r.Method == http.MethodOptions {
+			rw.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
 
 	_, pattern := s.mux.Handler(r)
 	defer func() {
@@ -45,7 +54,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	if pattern != "GET "+healthPath && pattern != "GET "+readyPath {
-		if ok, retry := s.limiter.allow(clientIP(r)); !ok {
+		if ok, retry := s.limiter.allow(clientAddress(r, s.proxies)); !ok {
 			rw.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(retry.Seconds()))))
 			respondWithError(rw, http.StatusTooManyRequests, "rate limit exceeded")
 			return
@@ -93,7 +102,7 @@ func (s *Server) observe(r *http.Request, pattern string, rw *responseWriter, el
 		slog.Int("status", status),
 		slog.Int64("bytes", rw.bytes),
 		slog.Duration("duration", elapsed),
-		slog.String("remote", clientIP(r)),
+		slog.String("remote", clientAddress(r, s.proxies)),
 		slog.String("request_id", id),
 	)
 }
@@ -170,13 +179,7 @@ func requestID(r *http.Request) string {
 	return hex.EncodeToString(b[:])
 }
 
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
+func clientIP(r *http.Request) string { return remoteHost(r) }
 
 // ---- authentication ----
 
@@ -231,7 +234,16 @@ func tokenFrom(r *http.Request) string {
 		}
 		return ""
 	}
-	return r.Header.Get("X-API-Key")
+	if token := r.Header.Get("X-API-Key"); token != "" {
+		return token
+	}
+	// EventSource cannot set a header. A stream may carry the key in the
+	// query string instead. Other routes ignore it, so it is not logged as
+	// part of every URL.
+	if strings.HasSuffix(r.URL.Path, "/records/stream") {
+		return r.URL.Query().Get("access_token")
+	}
+	return ""
 }
 
 // authorize reports whether the request may go on. When it may not, the

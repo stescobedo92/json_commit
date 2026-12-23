@@ -32,8 +32,11 @@ Client:
   tail       print records as they arrive
   info       describe a topic
   topics     list, create and delete topics
+  consumers  list consumer groups, or commit and reset their offsets
+  nack       copy the next record of a group to its dead-letter topic
   export     write the records of a topic to standard output, one JSON document per line
   import     append the records read from standard input
+  snapshot   download a consistent copy of a topic
   health     check that the server is running
 
 Other:
@@ -90,16 +93,19 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	}
 
 	commands := map[string]func(context.Context, []string) error{
-		"serve":   a.serve,
-		"produce": a.produce,
-		"read":    a.read,
-		"tail":    a.tail,
-		"info":    a.info,
-		"topics":  a.topics,
-		"export":  a.export,
-		"import":  a.importRecords,
-		"health":  a.health,
-		"version": a.version,
+		"serve":     a.serve,
+		"produce":   a.produce,
+		"read":      a.read,
+		"tail":      a.tail,
+		"info":      a.info,
+		"topics":    a.topics,
+		"consumers": a.consumers,
+		"nack":      a.nack,
+		"export":    a.export,
+		"snapshot":  a.snapshot,
+		"import":    a.importRecords,
+		"health":    a.health,
+		"version":   a.version,
 	}
 	run, ok := commands[command]
 	if !ok {

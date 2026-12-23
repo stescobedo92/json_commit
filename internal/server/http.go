@@ -63,6 +63,23 @@ type Config struct {
 	Version string
 	// Now is the clock of the rate limiter. Nil means time.Now.
 	Now func() time.Time
+	// CORSOrigin is sent as Access-Control-Allow-Origin when it is not empty.
+	// "*" allows any origin.
+	CORSOrigin string
+	// TrustedProxies are CIDRs or addresses of proxies whose
+	// X-Forwarded-For header is believed. An empty list ignores the header.
+	TrustedProxies []string
+	// MaxInFlightAppends limits how many appends run at once. Zero sets no
+	// limit. Further appends answer 429.
+	MaxInFlightAppends int
+	// ReplicaOf is the URL of a server this process copies. While it is set
+	// and the replica has not been promoted, writes are refused.
+	ReplicaOf string
+	// TLSCert and TLSKey are the files of the certificate the listener
+	// presents. Both empty means plain HTTP. They are read by the command
+	// line; New ignores them.
+	TLSCert string
+	TLSKey  string
 }
 
 // Server is the HTTP API. It is an http.Handler.
@@ -81,6 +98,10 @@ type Server struct {
 	// reads watch it, because their connections would never become idle.
 	stopCtx context.Context
 	stop    context.CancelFunc
+
+	appends chan struct{}
+	replica *replica
+	proxies *proxySet
 }
 
 func New(cfg Config) *Server {
@@ -123,6 +144,14 @@ func New(cfg Config) *Server {
 	}
 	s.stopCtx, s.stop = context.WithCancel(context.Background())
 	s.metrics = newServerMetrics(cfg.Metrics, cfg.Broker, cfg.Version)
+	if cfg.MaxInFlightAppends > 0 {
+		s.appends = make(chan struct{}, cfg.MaxInFlightAppends)
+	}
+	s.proxies = parseProxies(cfg.TrustedProxies)
+	if cfg.ReplicaOf != "" {
+		s.replica = newReplica(cfg.ReplicaOf, cfg.Broker, cfg.Logger)
+		go s.replica.run(s.stopCtx)
+	}
 
 	routes := s.routes()
 	for _, rt := range routes {
@@ -226,6 +255,7 @@ type TopicInfo struct {
 	FirstTimestamp *time.Time `json:"first_timestamp"`
 	LastTimestamp  *time.Time `json:"last_timestamp"`
 	Persistent     bool       `json:"persistent"`
+	Partitions     int        `json:"partitions,omitempty"`
 }
 
 type TopicsResponse struct {
@@ -233,7 +263,16 @@ type TopicsResponse struct {
 }
 
 type CreateTopicRequest struct {
-	Name string `json:"name"`
+	Name       string            `json:"name"`
+	Partitions int               `json:"partitions,omitempty"`
+	Compact    bool              `json:"compact,omitempty"`
+	Retention  *RetentionRequest `json:"retention,omitempty"`
+}
+
+type RetentionRequest struct {
+	MaxRecords uint64 `json:"max_records,omitempty"`
+	MaxBytes   int64  `json:"max_bytes,omitempty"`
+	MaxAge     string `json:"max_age,omitempty"`
 }
 
 type ConsumerInfo struct {

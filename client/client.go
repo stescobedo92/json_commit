@@ -235,6 +235,11 @@ type ReadOptions struct {
 	// Limit is the maximum number of records. Zero means the server's
 	// default.
 	Limit int
+	// Key, KeyPrefix and Header keep only the records that match. Header is
+	// "name=value".
+	Key       string
+	KeyPrefix string
+	Header    string
 	// Wait makes the server hold the request up to this long when there is
 	// nothing to return yet.
 	Wait time.Duration
@@ -259,6 +264,15 @@ func (c *Client) ReadRange(ctx context.Context, opts ReadOptions) (records []Rec
 	}
 	if opts.Limit > 0 {
 		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	if opts.Key != "" {
+		q.Set("key", opts.Key)
+	}
+	if opts.KeyPrefix != "" {
+		q.Set("key_prefix", opts.KeyPrefix)
+	}
+	if opts.Header != "" {
+		q.Set("header", opts.Header)
 	}
 	if opts.Wait > 0 {
 		q.Set("wait", opts.Wait.String())
@@ -297,6 +311,10 @@ type TailOptions struct {
 	// Limit is the maximum number of records per request. Zero means the
 	// server's default.
 	Limit int
+	// Key, KeyPrefix and Header keep only the records that match.
+	Key       string
+	KeyPrefix string
+	Header    string
 }
 
 // Tail calls fn for every record, in order, and keeps waiting for new ones
@@ -327,7 +345,7 @@ func (c *Client) Tail(ctx context.Context, opts TailOptions, fn func(Record) err
 		defer stopRenew()
 	}
 
-	read := ReadOptions{From: opts.From, Group: opts.Group, Member: opts.Member, Limit: opts.Limit, Wait: opts.Wait}
+	read := ReadOptions{From: opts.From, Group: opts.Group, Member: opts.Member, Limit: opts.Limit, Wait: opts.Wait, Key: opts.Key, KeyPrefix: opts.KeyPrefix, Header: opts.Header}
 	if read.Wait <= 0 {
 		read.Wait = 30 * time.Second
 	}
