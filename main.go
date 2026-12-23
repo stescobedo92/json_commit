@@ -3,15 +3,15 @@ package main
 import (
 	"log"
 
-	commitlog "github.com/stescobedo92/json_commit/internal/log"
+	"github.com/stescobedo92/json_commit/internal/broker"
 	"github.com/stescobedo92/json_commit/internal/server"
 )
 
 func main() {
-	l, err := commitlog.NewLog(commitlog.Config{})
+	b, err := broker.Open(broker.Config{AutoCreateTopics: true})
 	if err != nil {
 		log.Fatal(err)
 	}
-	serv := server.NewHTTPServer(":8080", l)
+	serv := server.NewHTTPServer(":8080", server.Config{Broker: b})
 	log.Fatal(serv.ListenAndServe())
 }
