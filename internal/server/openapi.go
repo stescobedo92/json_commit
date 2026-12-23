@@ -191,9 +191,17 @@ func schemas() map[string]any {
 			"headers":   headers,
 			"value":     prop("string", "byte", "The content of the record, in Base64."),
 		}),
-		"ProduceRequest":  object([]string{"record"}, map[string]any{"record": ref("RecordInput")}),
+		"ProduceRequest": object([]string{"record"}, map[string]any{
+			"record":              ref("RecordInput"),
+			"expected_offset":     prop("integer", "int64", "Append only when the next offset of the topic is this one."),
+			"expected_key_offset": nullable(prop("integer", "int64", "Append only when the latest record of the key has this offset. Null means the key has no record yet.")),
+		}),
 		"ProduceResponse": object([]string{"offset"}, map[string]any{"offset": prop("integer", "int64", "Offset of the new record.")}),
-		"BatchRequest":    object([]string{"records"}, map[string]any{"records": array(ref("RecordInput"))}),
+		"BatchRequest": object([]string{"records"}, map[string]any{
+			"records":             array(ref("RecordInput")),
+			"expected_offset":     prop("integer", "int64", "Append only when the next offset of the topic is this one."),
+			"expected_key_offset": nullable(prop("integer", "int64", "Append only when the latest record of every record's key has this offset. The records must share one key. Null means that key has no record yet.")),
+		}),
 		"BatchResponse": object([]string{"first_offset", "last_offset", "count"}, map[string]any{
 			"first_offset": prop("integer", "int64", ""),
 			"last_offset":  prop("integer", "int64", ""),

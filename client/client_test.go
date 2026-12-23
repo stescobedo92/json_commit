@@ -193,6 +193,26 @@ func TestWithAPIKey(t *testing.T) {
 	}
 }
 
+func TestProduceIfRejectsAStaleOffset(t *testing.T) {
+	c := newClient(t, startServer(t))
+	ctx := context.Background()
+	rec := client.Record{Key: "acct", Value: []byte("v1")}
+	zero := uint64(0)
+
+	offset, err := c.ProduceIf(ctx, rec, client.Conditions{Offset: &zero, NewKey: true})
+	if err != nil || offset != 0 {
+		t.Fatalf("ProduceIf = %d, %v; want 0", offset, err)
+	}
+	if _, err := c.ProduceIf(ctx, client.Record{Key: "acct", Value: []byte("v2")}, client.Conditions{KeyOffset: &zero}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.ProduceIf(ctx, client.Record{Key: "acct", Value: []byte("v3")}, client.Conditions{KeyOffset: &zero})
+	var apiErr *client.Error
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+		t.Fatalf("stale key: err = %v, want HTTP 409", err)
+	}
+}
+
 func TestIdempotencyKey(t *testing.T) {
 	c := newClient(t, startServer(t))
 	ctx := context.Background()

@@ -109,6 +109,28 @@ curl -X POST http://localhost:8080/records/batch \
 
 The records get consecutive offsets. If the server dies while it writes the batch, none of it is kept.
 
+### Append only when the log is unchanged
+
+`expected_offset` is the offset the new record must get. `expected_key_offset` is the offset of the latest record with the same key, and `null` means that key must not have a record yet. The server checks the condition as it appends, so two clients that read the same state cannot both write.
+
+```bash
+curl -X POST http://localhost:8080/records \
+  -d '{"record": {"key": "acct-1", "value": "djE="}, "expected_offset": 0, "expected_key_offset": null}'
+```
+
+A condition that no longer holds gets `409 Conflict`:
+
+```json
+{"error": "the log changed since it was read"}
+```
+
+The same fields work on a batch. Every record in that batch has to carry the same key. From the command line:
+
+```bash
+json_commit produce --key acct-1 --expected-offset 0 --expect-new-key "v1"
+json_commit produce --key acct-1 --expected-key-offset 0 "v2"
+```
+
 ### Read
 
 ```bash

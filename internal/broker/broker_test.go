@@ -309,6 +309,25 @@ func TestIdempotentProduce(t *testing.T) {
 	}
 }
 
+func TestIdempotentRetrySkipsTheCondition(t *testing.T) {
+	b := mustOpen(t, Config{IdempotencyTTL: time.Minute})
+	topic := mustTopic(t, b, "")
+	sum := [32]byte{1}
+	cond := commitlog.Condition{ExpectedOffset: new(uint64)}
+
+	if _, _, err := topic.Produce(rec("a"), "key-1", sum, cond); err != nil {
+		t.Fatal(err)
+	}
+	// The offset has moved. The same request is still the first one.
+	first, replayed, err := topic.Produce(rec("a"), "key-1", sum, cond)
+	if err != nil || first != 0 || !replayed {
+		t.Fatalf("retry = %d, %v, %v; want 0, true, nil", first, replayed, err)
+	}
+	if got := topic.Log().Stats().Records; got != 1 {
+		t.Errorf("records = %d, want 1", got)
+	}
+}
+
 func TestIdempotencyKeyExpires(t *testing.T) {
 	clock := &testClock{now: t0}
 	b := mustOpen(t, Config{IdempotencyTTL: time.Minute, Log: commitlog.Config{Now: clock.Now}})

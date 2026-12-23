@@ -49,15 +49,21 @@ func (t *Topic) Name() string { return t.name }
 func (t *Topic) Log() *commitlog.Log { return t.log }
 
 // Produce appends the records as one batch and returns the offset of the
-// first one.
+// first one. cond, when its fields are set, is checked as part of the
+// append: the records are stored only when the log still matches it.
 //
 // With an idempotency key, a request is carried out once: repeating it with
 // the same key and the same fingerprint, a hash of the request, appends
-// nothing and returns the offset of the first time, with replayed set. Using
-// the key for a different request fails with ErrIdempotencyMismatch.
-func (t *Topic) Produce(records []commitlog.Record, idempotencyKey string, fingerprint [32]byte) (first uint64, replayed bool, err error) {
+// nothing and returns the offset of the first time, with replayed set. The
+// condition is not checked again on that repeat. Using the key for a
+// different request fails with ErrIdempotencyMismatch.
+func (t *Topic) Produce(records []commitlog.Record, idempotencyKey string, fingerprint [32]byte, cond ...commitlog.Condition) (first uint64, replayed bool, err error) {
+	var when commitlog.Condition
+	if len(cond) > 0 {
+		when = cond[0]
+	}
 	if idempotencyKey == "" || !t.idem.enabled() {
-		first, err = t.log.AppendBatch(records)
+		first, err = t.log.AppendWhen(records, when)
 		return first, false, err
 	}
 
@@ -72,7 +78,7 @@ func (t *Topic) Produce(records []commitlog.Record, idempotencyKey string, finge
 		}
 		return e.first, true, nil
 	}
-	first, err = t.log.AppendBatch(records)
+	first, err = t.log.AppendWhen(records, when)
 	if err != nil {
 		return 0, false, err
 	}

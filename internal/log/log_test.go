@@ -1126,3 +1126,105 @@ func TestOpenRefusesCorruptSealedSegment(t *testing.T) {
 		t.Errorf("NewLog over a damaged sealed segment without index: err = %v, want ErrCorrupt", err)
 	}
 }
+
+func uint64p(n uint64) *uint64 { return &n }
+
+func TestAppendWhenOffsetMatches(t *testing.T) {
+	eachMode(t, func(t *testing.T, open func(Config) *Log) {
+		l := open(Config{})
+		appendValues(t, l, "a")
+
+		offset, err := l.AppendWhen([]Record{{Value: []byte("b")}}, Condition{ExpectedOffset: uint64p(1)})
+		if err != nil || offset != 1 {
+			t.Fatalf("AppendWhen = %d, %v; want offset 1", offset, err)
+		}
+		if _, err := l.AppendWhen([]Record{{Value: []byte("c")}}, Condition{ExpectedOffset: uint64p(1)}); !errors.Is(err, ErrConditionNotMet) {
+			t.Fatalf("stale offset: err = %v, want ErrConditionNotMet", err)
+		}
+		if got := l.Stats().Records; got != 2 {
+			t.Errorf("records = %d, want 2: the rejected append must store nothing", got)
+		}
+	})
+}
+
+func TestAppendWhenKeyMatches(t *testing.T) {
+	eachMode(t, func(t *testing.T, open func(Config) *Log) {
+		l := open(Config{})
+		if _, err := l.Append(Record{Key: "acct", Value: []byte("v1")}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.Append(Record{Key: "other", Value: []byte("x")}); err != nil {
+			t.Fatal(err)
+		}
+
+		fresh := Condition{KeyChecked: true, Key: "acct", KeyAbsent: true}
+		if _, err := l.AppendWhen([]Record{{Key: "acct", Value: []byte("v2")}}, fresh); !errors.Is(err, ErrConditionNotMet) {
+			t.Fatalf("key that already exists: err = %v, want ErrConditionNotMet", err)
+		}
+
+		next := Condition{KeyChecked: true, Key: "acct", KeyOffset: 0}
+		offset, err := l.AppendWhen([]Record{{Key: "acct", Value: []byte("v2")}}, next)
+		if err != nil || offset != 2 {
+			t.Fatalf("AppendWhen = %d, %v; want offset 2", offset, err)
+		}
+		if _, err := l.AppendWhen([]Record{{Key: "acct", Value: []byte("v3")}}, next); !errors.Is(err, ErrConditionNotMet) {
+			t.Fatalf("stale key offset: err = %v, want ErrConditionNotMet", err)
+		}
+
+		missing := Condition{KeyChecked: true, Key: "new", KeyAbsent: true}
+		if _, err := l.AppendWhen([]Record{{Key: "new", Value: []byte("a")}}, missing); err != nil {
+			t.Fatalf("absent key: %v", err)
+		}
+	})
+}
+
+func TestAppendWhenKeySurvivesReopenAndRemoval(t *testing.T) {
+	dir := t.TempDir()
+	l := mustOpen(t, Config{Dir: dir})
+	if _, err := l.Append(Record{Key: "acct", Value: []byte("v1")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	l = mustOpen(t, Config{Dir: dir})
+	offset, err := l.AppendWhen([]Record{{Key: "acct", Value: []byte("v2")}}, Condition{KeyChecked: true, Key: "acct", KeyOffset: 0})
+	if err != nil || offset != 1 {
+		t.Fatalf("after reopen = %d, %v; want offset 1", offset, err)
+	}
+	if err := l.Truncate(2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.AppendWhen([]Record{{Key: "acct", Value: []byte("v3")}}, Condition{KeyChecked: true, Key: "acct", KeyAbsent: true}); err != nil {
+		t.Fatalf("key whose records were removed: %v", err)
+	}
+}
+
+func TestAppendWhenOnlyOneCallerWinsTheOffset(t *testing.T) {
+	l := mustOpen(t, Config{})
+	expect := uint64p(0)
+	var wg sync.WaitGroup
+	won := 0
+	var mu sync.Mutex
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := l.AppendWhen([]Record{{Value: []byte("a")}}, Condition{ExpectedOffset: expect})
+			if err == nil {
+				mu.Lock()
+				won++
+				mu.Unlock()
+				return
+			}
+			if !errors.Is(err, ErrConditionNotMet) {
+				t.Errorf("err = %v, want nil or ErrConditionNotMet", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if won != 1 || l.Stats().Records != 1 {
+		t.Errorf("won = %d, records = %d; want 1 and 1", won, l.Stats().Records)
+	}
+}

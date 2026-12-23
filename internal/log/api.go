@@ -31,4 +31,23 @@ var (
 	ErrEmptyBatch     = errors.New("batch is empty")
 	ErrClosed         = errors.New("log is closed")
 	ErrCorrupt        = errors.New("log data is corrupt")
+	// ErrConditionNotMet means an append asked for a state the log no longer
+	// has: the next offset moved, or the latest record of a key did.
+	ErrConditionNotMet = errors.New("the log changed since it was read")
 )
+
+// Condition restricts an append. The zero value appends unconditionally.
+//
+// The check and the append happen together, so two callers that expect the
+// same state cannot both succeed.
+type Condition struct {
+	// ExpectedOffset, when set, requires the appended records to start at
+	// this offset.
+	ExpectedOffset *uint64
+	// KeyChecked compares the latest readable record of Key with KeyOffset.
+	// KeyAbsent requires that Key has no readable record.
+	KeyChecked bool
+	Key        string
+	KeyAbsent  bool
+	KeyOffset  uint64
+}

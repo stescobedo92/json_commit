@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
@@ -162,6 +163,31 @@ func (s *Server) BeginShutdown() { s.stop() }
 
 type ProduceRequest struct {
 	Record *recordInput `json:"record"`
+	writeCondition
+}
+
+// writeCondition is the optional guard on an append. expected_key_offset
+// null means the key must not have a record yet.
+type writeCondition struct {
+	ExpectedOffset    *uint64  `json:"expected_offset"`
+	ExpectedKeyOffset jsonUint `json:"expected_key_offset"`
+}
+
+// jsonUint is a JSON integer that may be left out, null, or a number.
+type jsonUint struct {
+	Set   bool
+	Null  bool
+	Value uint64
+}
+
+func (n *jsonUint) UnmarshalJSON(data []byte) error {
+	n.Set = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		n.Null = true
+		return nil
+	}
+	n.Null = false
+	return json.Unmarshal(data, &n.Value)
 }
 
 type ProduceResponse struct {
@@ -170,6 +196,7 @@ type ProduceResponse struct {
 
 type BatchRequest struct {
 	Records []recordInput `json:"records"`
+	writeCondition
 }
 
 type BatchResponse struct {

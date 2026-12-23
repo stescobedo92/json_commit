@@ -64,6 +64,31 @@ func (h *headerFlag) Set(s string) error {
 
 func (h *headerFlag) String() string { return "" }
 
+// produceConditions reads the conditional-append flags. An empty string
+// means the flag was not set.
+func produceConditions(offset, keyOffset string, newKey bool) (client.Conditions, error) {
+	var cond client.Conditions
+	if offset != "" {
+		n, err := strconv.ParseUint(offset, 10, 64)
+		if err != nil {
+			return cond, usagef("invalid --expected-offset %q", offset)
+		}
+		cond.Offset = &n
+	}
+	if keyOffset != "" && newKey {
+		return cond, usagef("--expected-key-offset and --expect-new-key cannot be used together")
+	}
+	if keyOffset != "" {
+		n, err := strconv.ParseUint(keyOffset, 10, 64)
+		if err != nil {
+			return cond, usagef("invalid --expected-key-offset %q", keyOffset)
+		}
+		cond.KeyOffset = &n
+	}
+	cond.NewKey = newKey
+	return cond, nil
+}
+
 func printRecord(w io.Writer, r client.Record, asJSON bool) error {
 	if !asJSON {
 		_, err := fmt.Fprintf(w, "%s\n", r.Value)
@@ -84,7 +109,14 @@ func (a *App) produce(ctx context.Context, args []string) error {
 	var headers headerFlag
 	fs.Var(&headers, "header", "header of the records, as name=value; repeat the flag for more than one")
 	idempotencyKey := fs.String("idempotency-key", "", "makes the command safe to run again: the server stores the records once")
+	expectedOffset := fs.String("expected-offset", "", "append only when the next offset of the topic is this one")
+	expectedKeyOffset := fs.String("expected-key-offset", "", "append only when the latest record of --key has this offset")
+	expectNewKey := fs.Bool("expect-new-key", false, "append only when --key has no record yet")
 	if err := a.parse(fs, args); err != nil {
+		return err
+	}
+	cond, err := produceConditions(*expectedOffset, *expectedKeyOffset, *expectNewKey)
+	if err != nil {
 		return err
 	}
 	c, err := cf.client()
@@ -115,10 +147,10 @@ func (a *App) produce(ctx context.Context, args []string) error {
 		}
 		first, last := uint64(0), uint64(0)
 		if len(records) == 1 {
-			first, err = c.Produce(ctx, records[0], opts...)
+			first, err = c.ProduceIf(ctx, records[0], cond, opts...)
 			last = first
 		} else {
-			first, last, err = c.ProduceBatch(ctx, records, opts...)
+			first, last, err = c.ProduceBatchIf(ctx, records, cond, opts...)
 		}
 		if err != nil {
 			return err

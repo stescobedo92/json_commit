@@ -79,7 +79,7 @@ func (s *Server) routes() []route {
 			params: []paramDoc{paramIdempotencyKey},
 			body:   &bodyDoc{schema: "ProduceRequest"},
 			ok:     respDoc{status: 201, desc: "The record was appended.", schema: "ProduceResponse"},
-			errors: []int{400, 404, 413, 422},
+			errors: []int{400, 404, 409, 413, 422},
 		}},
 		{method: "POST", path: "/records/batch", scoped: true, handler: s.handleProduceBatch, doc: opDoc{
 			id: "produceBatch", tag: "records", summary: "Append several records at once",
@@ -87,7 +87,7 @@ func (s *Server) routes() []route {
 			params: []paramDoc{paramIdempotencyKey},
 			body:   &bodyDoc{schema: "BatchRequest"},
 			ok:     respDoc{status: 201, desc: "The records were appended.", schema: "BatchResponse"},
-			errors: []int{400, 404, 413, 422},
+			errors: []int{400, 404, 409, 413, 422},
 		}},
 		{method: "GET", path: "/records", scoped: true, handler: s.handleReadRange, doc: opDoc{
 			id: "readRecords", tag: "records", summary: "Read a range of records",

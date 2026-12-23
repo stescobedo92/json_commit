@@ -57,7 +57,8 @@ func statusOf(err error) int {
 	case errors.Is(err, broker.ErrTopicExists),
 		errors.Is(err, broker.ErrDefaultTopic),
 		errors.Is(err, broker.ErrTooManyTopics),
-		errors.Is(err, broker.ErrTooManyGroups):
+		errors.Is(err, broker.ErrTooManyGroups),
+		errors.Is(err, commitlog.ErrConditionNotMet):
 		return http.StatusConflict
 	case errors.Is(err, commitlog.ErrRecordTooLarge):
 		return http.StatusRequestEntityTooLarge
@@ -201,7 +202,7 @@ func (s *Server) handleProduce(w http.ResponseWriter, r *http.Request) {
 		respondWithError(w, http.StatusBadRequest, "Invalid request payload")
 		return
 	}
-	s.produce(w, r, body, []record{*req.Record}, func(first uint64) any {
+	s.produce(w, r, body, []record{*req.Record}, req.writeCondition, func(first uint64) any {
 		return ProduceResponse{Offset: first}
 	})
 }
@@ -217,14 +218,14 @@ func (s *Server) handleProduceBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	count := len(req.Records)
-	s.produce(w, r, body, req.Records, func(first uint64) any {
+	s.produce(w, r, body, req.Records, req.writeCondition, func(first uint64) any {
 		return BatchResponse{FirstOffset: first, LastOffset: first + uint64(count) - 1, Count: count}
 	})
 }
 
 // produce appends the records as one batch and answers with what response
 // builds from the offset of the first one.
-func (s *Server) produce(w http.ResponseWriter, r *http.Request, body []byte, records []record, response func(first uint64) any) {
+func (s *Server) produce(w http.ResponseWriter, r *http.Request, body []byte, records []record, guard writeCondition, response func(first uint64) any) {
 	key := r.Header.Get("Idempotency-Key")
 	if len(key) > 255 {
 		respondWithError(w, http.StatusBadRequest, "Invalid 'Idempotency-Key' header: it has more than 255 characters")
@@ -241,11 +242,16 @@ func (s *Server) produce(w http.ResponseWriter, r *http.Request, body []byte, re
 		records[i].Timestamp = time.Time{}
 		size += uint64(len(records[i].Key) + len(records[i].Value))
 	}
+	cond, problem := conditionOf(records, guard)
+	if problem != "" {
+		respondWithError(w, http.StatusBadRequest, problem)
+		return
+	}
 	var fingerprint [sha256.Size]byte
 	if key != "" {
 		fingerprint = sha256.Sum256(body)
 	}
-	first, replayed, err := topic.Produce(records, key, fingerprint)
+	first, replayed, err := topic.Produce(records, key, fingerprint, cond)
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -258,6 +264,29 @@ func (s *Server) produce(w http.ResponseWriter, r *http.Request, body []byte, re
 	s.metrics.appended.With(topic.Name()).Add(uint64(len(records)))
 	s.metrics.appendedBytes.With(topic.Name()).Add(size)
 	respondWithJSON(w, http.StatusCreated, response(first))
+}
+
+// conditionOf turns the guard on a request into the check the log applies.
+// problem is not empty when the guard cannot be applied to these records.
+func conditionOf(records []record, guard writeCondition) (commitlog.Condition, string) {
+	cond := commitlog.Condition{ExpectedOffset: guard.ExpectedOffset}
+	if !guard.ExpectedKeyOffset.Set {
+		return cond, ""
+	}
+	if len(records) == 0 || records[0].Key == "" {
+		return cond, "expected_key_offset needs a record key"
+	}
+	key := records[0].Key
+	for i := range records {
+		if records[i].Key != key {
+			return cond, "expected_key_offset needs every record to have the same key"
+		}
+	}
+	cond.KeyChecked = true
+	cond.Key = key
+	cond.KeyAbsent = guard.ExpectedKeyOffset.Null
+	cond.KeyOffset = guard.ExpectedKeyOffset.Value
+	return cond, ""
 }
 
 // ---- reading ----

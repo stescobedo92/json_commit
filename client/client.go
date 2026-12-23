@@ -119,11 +119,30 @@ func IdempotencyKey(key string) ProduceOption {
 	return func(r *http.Request) { r.Header.Set("Idempotency-Key", key) }
 }
 
+// Conditions restricts an append. The zero value appends unconditionally.
+// The server stores the records only when every field that is set still
+// matches the topic, and it checks that together with the append.
+type Conditions struct {
+	// Offset is the offset the new records must start at.
+	Offset *uint64
+	// KeyOffset is the offset of the latest record that has the same key.
+	KeyOffset *uint64
+	// NewKey requires that the key has no record that can still be read.
+	NewKey bool
+}
+
 // Produce appends a record and returns its offset.
 func (c *Client) Produce(ctx context.Context, rec Record, opts ...ProduceOption) (uint64, error) {
-	body := struct {
-		Record recordInput `json:"record"`
-	}{inputOf(rec)}
+	return c.ProduceIf(ctx, rec, Conditions{}, opts...)
+}
+
+// ProduceIf is Produce that appends rec only when cond holds.
+func (c *Client) ProduceIf(ctx context.Context, rec Record, cond Conditions, opts ...ProduceOption) (uint64, error) {
+	body, err := writeBody(cond)
+	if err != nil {
+		return 0, err
+	}
+	body.Record = ptrInput(inputOf(rec))
 	var out struct {
 		Offset uint64 `json:"offset"`
 	}
@@ -136,9 +155,16 @@ func (c *Client) Produce(ctx context.Context, rec Record, opts ...ProduceOption)
 // ProduceBatch appends the records together, with consecutive offsets, and
 // returns the first and the last one.
 func (c *Client) ProduceBatch(ctx context.Context, recs []Record, opts ...ProduceOption) (first, last uint64, err error) {
-	body := struct {
-		Records []recordInput `json:"records"`
-	}{make([]recordInput, len(recs))}
+	return c.ProduceBatchIf(ctx, recs, Conditions{}, opts...)
+}
+
+// ProduceBatchIf is ProduceBatch that appends the records only when cond holds.
+func (c *Client) ProduceBatchIf(ctx context.Context, recs []Record, cond Conditions, opts ...ProduceOption) (first, last uint64, err error) {
+	body, err := writeBody(cond)
+	if err != nil {
+		return 0, 0, err
+	}
+	body.Records = make([]recordInput, len(recs))
 	for i, r := range recs {
 		body.Records[i] = inputOf(r)
 	}
@@ -150,6 +176,35 @@ func (c *Client) ProduceBatch(ctx context.Context, recs []Record, opts ...Produc
 		return 0, 0, err
 	}
 	return out.First, out.Last, nil
+}
+
+// writeJSON is the body of an append. Empty optional fields are left out,
+// and a null expected_key_offset is sent as JSON null.
+type writeJSON struct {
+	Record            *recordInput    `json:"record,omitempty"`
+	Records           []recordInput   `json:"records,omitempty"`
+	ExpectedOffset    *uint64         `json:"expected_offset,omitempty"`
+	ExpectedKeyOffset json.RawMessage `json:"expected_key_offset,omitempty"`
+}
+
+func ptrInput(in recordInput) *recordInput { return &in }
+
+func writeBody(cond Conditions) (writeJSON, error) {
+	if cond.NewKey && cond.KeyOffset != nil {
+		return writeJSON{}, errors.New("a new key and an expected key offset cannot both be set")
+	}
+	body := writeJSON{ExpectedOffset: cond.Offset}
+	switch {
+	case cond.NewKey:
+		body.ExpectedKeyOffset = json.RawMessage("null")
+	case cond.KeyOffset != nil:
+		data, err := json.Marshal(*cond.KeyOffset)
+		if err != nil {
+			return writeJSON{}, err
+		}
+		body.ExpectedKeyOffset = data
+	}
+	return body, nil
 }
 
 // Read returns the record at offset.

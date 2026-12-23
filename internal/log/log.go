@@ -94,6 +94,10 @@ type Log struct {
 	// so that the warning about it is logged once.
 	stuck     bool
 	stuckBase uint64
+	// keys is the latest readable offset of every non-empty key. It stays
+	// nil until an append asks for it, and is then filled from the records
+	// the log still holds.
+	keys map[string]uint64
 }
 
 // NewLog opens the log stored in config.Dir, creating it when it does not
@@ -286,6 +290,12 @@ func (l *Log) Append(record Record) (uint64, error) {
 //
 // The offset and the timestamp the log assigns are written back to records.
 func (l *Log) AppendBatch(records []Record) (uint64, error) {
+	return l.AppendWhen(records, Condition{})
+}
+
+// AppendWhen is AppendBatch that stores the records only when cond holds.
+// When it does not, nothing is written and the error is ErrConditionNotMet.
+func (l *Log) AppendWhen(records []Record, cond Condition) (uint64, error) {
 	if len(records) == 0 {
 		return 0, ErrEmptyBatch
 	}
@@ -304,6 +314,9 @@ func (l *Log) AppendBatch(records []Record) (uint64, error) {
 	}
 
 	first := l.nextLocked()
+	if err := l.checkConditionLocked(first, cond); err != nil {
+		return 0, err
+	}
 	clock := l.cfg.Now()
 	now := clock.UnixNano()
 	lastTS := l.lastTS
@@ -336,6 +349,9 @@ func (l *Log) AppendBatch(records []Record) (uint64, error) {
 	if err := active.append(records, l.cfg.SyncOnAppend); err != nil {
 		return 0, err
 	}
+	for i := range records {
+		l.noteKeyLocked(records[i].Key, records[i].Offset)
+	}
 	l.lastTS = lastTS
 	if !l.cfg.SyncOnAppend {
 		l.dirty.Store(true)
@@ -345,6 +361,88 @@ func (l *Log) AppendBatch(records []Record) (uint64, error) {
 	close(l.notify)
 	l.notify = make(chan struct{})
 	return first, nil
+}
+
+// checkConditionLocked reports whether cond still describes this log.
+func (l *Log) checkConditionLocked(next uint64, cond Condition) error {
+	if cond.ExpectedOffset != nil && *cond.ExpectedOffset != next {
+		return ErrConditionNotMet
+	}
+	if !cond.KeyChecked {
+		return nil
+	}
+	got, ok, err := l.latestKeyLocked(cond.Key)
+	if err != nil {
+		return err
+	}
+	if cond.KeyAbsent {
+		if ok {
+			return ErrConditionNotMet
+		}
+		return nil
+	}
+	if !ok || got != cond.KeyOffset {
+		return ErrConditionNotMet
+	}
+	return nil
+}
+
+// latestKeyLocked is the offset of the newest readable record with key.
+func (l *Log) latestKeyLocked(key string) (uint64, bool, error) {
+	if err := l.ensureKeysLocked(); err != nil {
+		return 0, false, err
+	}
+	offset, ok := l.keys[key]
+	if !ok || offset < l.start {
+		return 0, false, nil
+	}
+	return offset, true, nil
+}
+
+// ensureKeysLocked fills keys from the records that can still be read.
+// Building it reads every one of them, so it waits until a caller asks.
+func (l *Log) ensureKeysLocked() error {
+	if l.keys != nil {
+		return nil
+	}
+	keys := make(map[string]uint64)
+	end := l.nextLocked()
+	from := l.start
+	for from < end {
+		seg := l.segmentForLocked(from)
+		left := int(seg.idx().next() - from)
+		for left > 0 {
+			take := left
+			if take > 512 {
+				take = 512
+			}
+			recs, err := seg.read(from, take)
+			if err != nil {
+				return err
+			}
+			if len(recs) == 0 {
+				return fmt.Errorf("%w: segment %d returned no records at offset %d", ErrCorrupt, seg.idx().base, from)
+			}
+			for i := range recs {
+				if recs[i].Key != "" {
+					keys[recs[i].Key] = recs[i].Offset
+				}
+			}
+			from += uint64(len(recs))
+			left -= len(recs)
+		}
+	}
+	l.keys = keys
+	return nil
+}
+
+// noteKeyLocked records an append. It does nothing until the index exists:
+// the next lookup reads this record along with the older ones.
+func (l *Log) noteKeyLocked(key string, offset uint64) {
+	if l.keys == nil || key == "" {
+		return
+	}
+	l.keys[key] = offset
 }
 
 // rollLocked seals the active segment and starts a new one after it.

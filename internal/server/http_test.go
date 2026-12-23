@@ -799,6 +799,27 @@ func TestIdempotencyKeyOnBatches(t *testing.T) {
 	}
 }
 
+func TestConditionalAppend(t *testing.T) {
+	e := newEnv(t)
+	body := fmt.Sprintf(`{"record":{"key":"acct","value":%q},"expected_offset":0,"expected_key_offset":null}`, b64("v1"))
+	e.do("POST", "/records", body).wantStatus(http.StatusCreated)
+
+	stale := fmt.Sprintf(`{"record":{"key":"acct","value":%q},"expected_offset":0}`, b64("v2"))
+	e.do("POST", "/records", stale).wantError(http.StatusConflict, "the log changed since it was read")
+
+	next := fmt.Sprintf(`{"record":{"key":"acct","value":%q},"expected_key_offset":0}`, b64("v2"))
+	got := e.do("POST", "/records", next).wantStatus(http.StatusCreated)
+	if got.body != `{"offset":1}` {
+		t.Errorf("body = %s, want offset 1", got.body)
+	}
+
+	e.do("POST", "/records", fmt.Sprintf(`{"record":{"value":%q},"expected_key_offset":null}`, b64("x"))).
+		wantError(http.StatusBadRequest, "expected_key_offset needs a record key")
+
+	batch := fmt.Sprintf(`{"records":[{"key":"a","value":%q},{"key":"b","value":%q}],"expected_key_offset":0}`, b64("a"), b64("b"))
+	e.do("POST", "/records/batch", batch).wantError(http.StatusBadRequest, "expected_key_offset needs every record to have the same key")
+}
+
 // ---- export and import ----
 
 func TestExportThenImportCopiesATopic(t *testing.T) {

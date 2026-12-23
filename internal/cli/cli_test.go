@@ -191,6 +191,22 @@ func TestProduceWithIdempotencyKey(t *testing.T) {
 	}
 }
 
+func TestProduceExpectedOffset(t *testing.T) {
+	url, _ := startServer(t)
+
+	ok(t, "", "produce", "--server", url, "--key", "acct", "--expected-offset", "0", "--expect-new-key", "v1")
+	out := ok(t, "", "produce", "--server", url, "--key", "acct", "--expected-key-offset", "0", "v2")
+	if out != "1\n" {
+		t.Fatalf("offset = %q, want 1", out)
+	}
+	if r := run(nil, "", "produce", "--server", url, "--key", "acct", "--expected-key-offset", "0", "v3"); r.code != 1 {
+		t.Fatalf("stale key: exit code %d, want 1; stderr: %s", r.code, r.stderr)
+	}
+	if r := run(nil, "", "produce", "--server", url, "--expected-key-offset", "0", "--expect-new-key", "v"); r.code != 2 {
+		t.Fatalf("both key conditions: exit code %d, want 2", r.code)
+	}
+}
+
 func TestTailFollowsTheTopic(t *testing.T) {
 	url, _ := startServer(t)
 	ok(t, "", "produce", "--server", url, "old")
