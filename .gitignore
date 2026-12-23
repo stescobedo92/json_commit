@@ -19,3 +19,12 @@
 
 # Go workspace file
 go.work
+
+# Binary built with `go build`
+/json_commit
+
+# Release archives built by scripts/build-release.sh
+/dist/
+
+# Data directory of a server started here
+/data/
