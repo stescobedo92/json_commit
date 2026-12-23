@@ -1,0 +1,5 @@
+.git
+.github
+dist
+data
+*.exe
