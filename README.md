@@ -64,14 +64,21 @@ Every operation on records exists in two forms. The short one, such as `/records
 | `POST /records/batch` | Append several records, all or none |
 | `GET /records/{offset}` | Read one record |
 | `GET /records` | Read a range of records |
+| `GET /records/latest?key=` | Read the newest record of a key |
 | `GET /records/stream` | Follow the topic as server-sent events |
 | `DELETE /records?before=N` | Delete the records below offset N |
 | `GET /consumers` | List the consumer groups |
 | `GET`, `PUT`, `DELETE /consumers/{group}/offset` | Read, commit or forget the offset of a group |
-| `GET /export`, `POST /import` | Back up and restore as JSON Lines |
+| `POST`, `DELETE /consumers/{group}/lease` | Hold a group exclusively, or give it up |
+| `POST /consumers/{group}/nack` | Copy the group's next record to `<topic>.dlq` and move on |
+| `POST /compact` | Keep only the newest record of each key |
+| `GET /snapshot`, `POST /restore` | Download and replace a topic as a tar, offsets included |
+| `GET`, `POST /subscriptions`, `DELETE /subscriptions/{id}` | List, add and remove a webhook |
+| `GET /export`, `POST /import` | Back up and restore as JSON Lines. Import assigns new offsets |
 | `GET /log` | Describe the topic `default` |
 | `GET /topics`, `POST /topics` | List and create topics |
 | `GET`, `DELETE /topics/{topic}` | Describe and delete a topic |
+| `POST /cluster/promote` | Stop copying a primary and accept writes |
 | `GET /healthz`, `GET /readyz` | Liveness and readiness |
 | `GET /metrics` | Prometheus metrics |
 | `GET /openapi.json` | The full description of the API |
@@ -161,8 +168,12 @@ curl "http://localhost:8080/records?from=0&limit=100"
 | Parameter | Meaning |
 | --- | --- |
 | `from` | An offset, `earliest` or `latest`. The default is `earliest`. |
-| `since` | Start at the first record with this timestamp or a later one, such as `2026-01-02T15:04:05Z`. |
+| `since` | Start at the first record with this timestamp or a later one, such as `2026-01-02T15:04:05Z`. The lookup uses the timestamp index. |
 | `group` | Start at the offset this consumer group committed. |
+| `key` | Return only records with this key. |
+| `key_prefix` | Return only records whose key starts with this text. |
+| `header` | Return only records with this header, written as `name=value`. |
+| `partition` | Read one partition. The default is `0`. |
 | `limit` | Maximum number of records, from 1 to 1000. The default is 100. |
 | `wait` | With nothing to return, wait up to this long for new records: `30s`, or a number of seconds. At most 60 seconds. |
 
@@ -173,6 +184,12 @@ curl "http://localhost:8080/records?from=4&wait=30s"
 ```
 
 A `from` below the oldest record starts at the oldest one. A `from` past the end is pulled back to the end.
+
+The newest record of a key, after compaction or not:
+
+```bash
+curl "http://localhost:8080/records/latest?key=acct-1"
+```
 
 ### Follow a topic live
 
@@ -186,7 +203,13 @@ event: record
 data: {"offset":0,"timestamp":"2026-01-02T15:04:05.123Z","value":"SGVsbG8gV29ybGQh"}
 ```
 
-The stream starts at the end of the topic unless `from`, `since` or `group` say otherwise. The `id` of an event is its offset, so a client that reconnects with the `Last-Event-ID` header, as browsers do, continues where it stopped.
+The stream starts at the end of the topic unless `from`, `since` or `group` say otherwise. The `id` of an event is its offset, so a client that reconnects with the `Last-Event-ID` header, as browsers do, continues where it stopped. `key`, `key_prefix` and `header` filter the events the same way they filter a range.
+
+A browser's `EventSource` cannot set `Authorization`. Put the API key in the query string of the stream only:
+
+```bash
+curl -N "http://localhost:8080/records/stream?access_token=write-secret"
+```
 
 ### Consumer groups
 
@@ -233,6 +256,21 @@ json_commit tail --group billing --member billing-1
 
 Use a different member name for each process. A read that does not name the group is unchanged: the lease guards the group, not the topic.
 
+### Reject one record
+
+`nack` copies the record the group would read next into `<topic>.dlq` and advances the group by one. The copy keeps the key and the value, and adds `json_commit.dlq.topic`, `json_commit.dlq.offset`, `json_commit.dlq.group` and, when you send one, `json_commit.dlq.reason`. A topic whose name already ends in `.dlq` cannot be nacked again. While a lease is live, send the same member and epoch as for a commit.
+
+```bash
+curl -X POST http://localhost:8080/consumers/billing/nack \
+  -d '{"reason": "bad payload", "member": "billing-1", "epoch": 1}'
+```
+
+```json
+{"dlq_offset": 0}
+```
+
+When the group has already read every record, the answer is `409` and nothing is copied.
+
 ### Retry without duplicates
 
 A client that gets no answer cannot know whether its record was stored. With an `Idempotency-Key` it can send the request again:
@@ -258,6 +296,66 @@ curl -X POST http://localhost:8080/topics/orders-copy/import --data-binary @orde
 ```
 
 The export has one record per line. The import keeps the timestamps and assigns new offsets. It stops at the first line it cannot read; the answer says which line it was and how many records were imported before it.
+
+A snapshot is a tar of the topic directory, taken while no append runs. Offsets, consumer groups and idempotency keys come back as they were. The topic has to be on disk.
+
+```bash
+curl http://localhost:8080/topics/orders/snapshot > orders.tar
+curl -X POST http://localhost:8080/topics/orders/restore --data-binary @orders.tar
+```
+
+`POST /restore` replaces the topic and answers `204`. `json_commit snapshot --topic orders` writes the same tar to standard output.
+
+### Keep the newest value of a key
+
+`POST /compact` rewrites each segment. For every key, the newest record stays. Each older copy stays at its offset, with an empty value and the header `json_commit.superseded: 1`. A range read skips those copies. `GET /records/{offset}` still returns the tombstone. Records with no key are left alone.
+
+```bash
+curl -X POST http://localhost:8080/topics/orders/compact
+```
+
+```json
+{"compacted": 12}
+```
+
+Creating a topic with `"compact": true` repeats that on the retention interval.
+
+### Partitions and retention of one topic
+
+`partitions` is how many logs the topic holds, from 1 to 64. A record with a key always goes to the same partition. Records with no key take turns. `partition` on a read selects one of them. The default is partition 0, which is the whole topic when there is only one.
+
+`retention` overrides the server limits for that topic. `max_age` is a duration such as `24h`. A zero field sets no limit.
+
+```bash
+curl -X POST http://localhost:8080/topics \
+  -d '{"name": "orders", "partitions": 4, "compact": true, "retention": {"max_records": 100000, "max_age": "168h"}}'
+```
+
+### Webhooks
+
+A subscription posts each new batch to a URL as `{"topic": "orders", "records": [...]}`. The offset moves forward only after a `2xx`. A failed delivery is tried again later, and `failures` counts the streak.
+
+```bash
+curl -X POST http://localhost:8080/topics/orders/subscriptions \
+  -d '{"url": "https://example.com/hooks/orders"}'
+curl http://localhost:8080/topics/orders/subscriptions
+curl -X DELETE http://localhost:8080/topics/orders/subscriptions/SUBSCRIPTION_ID
+```
+
+The subscription starts at the end of the topic, so it does not replay records that were already there.
+
+### A replica
+
+`--replica-of` is the URL of the server to copy. The copy refuses writes with `409` until it is promoted. Promotion stops the copy and accepts writes. There is no election: you choose when the copy becomes the writer.
+
+```bash
+json_commit --data-dir ./replica --replica-of http://primary:8080
+curl -X POST http://localhost:8080/cluster/promote
+```
+
+The offsets match while the copy has every record the primary still has. If the primary has already deleted records the copy never saw, the copy stops at that gap and logs it.
+
+With API keys set, each successful append also writes one JSON record to the topic `_audit`: the topic, the offset, how many records, the request id, and a short fingerprint of the key. The key itself is not stored. The audit topic is not audited again.
 
 ## 🧑‍💻 Command line
 
@@ -326,6 +424,13 @@ Every flag of the server can also be set with an environment variable named afte
 | `--read-api-keys` | none | Comma-separated keys that may only read |
 | `--rate-limit` | `0` | Requests per second allowed to each client address |
 | `--rate-burst` | `0` | Requests a client may make at once. `0` means one second's worth |
+| `--trusted-proxies` | none | Comma-separated addresses or CIDRs whose `X-Forwarded-For` is trusted |
+| `--cors-origin` | none | Value of `Access-Control-Allow-Origin`. `*` allows any origin |
+| `--max-appends` | `0` | How many appends may run at once. Further ones answer `429`. `0` sets no limit |
+| `--replica-of` | none | Copy records from this server URL and refuse writes until `POST /cluster/promote` |
+| `--tls-cert`, `--tls-key` | none | Certificate and private key. Set both to serve HTTPS |
+| `--index-stride` | `1` | Records per in-memory index entry of a sealed segment |
+| `--compress` | `false` | Gzip a segment once it will receive no more records |
 | `--shutdown-timeout` | `15s` | How long to wait for requests in progress when stopping |
 | `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
 | `--log-format` | `text` | `text` or `json` |
@@ -338,10 +443,14 @@ With `--data-dir`, each topic is a directory of segment files:
 
 ```
 data/topics/topic-orders/
-  00000000000000000000.log     records 0 to 41,231
-  00000000000000000000.index   where each of them starts
+  00000000000000000000.log     records of partition 0, or 000....log.gz once the segment is sealed and --compress is on
+  00000000000000000000.index   where each record starts
   00000000000000041232.log     the segment being written
-  consumers.json               offsets of the consumer groups
+  consumers.json               offsets and leases of the consumer groups
+  idempotency.json             keys that have not expired
+  config.json                  partitions, compaction and the topic's own retention
+  subscriptions.json           webhook URLs and how far each one has delivered
+  p1/                          partition 1, when the topic has more than one. Partition 0 stays in this directory
 ```
 
 - **Appends** go to the end of the newest segment. With `--fsync always`, the default, the server answers only after the record is on disk. An interval or `never` is faster, and can lose the last appends if the machine loses power; a crash of the server alone loses nothing. If that happens, the offsets of the lost records are given to the records that come next, and a consumer group that had read past them continues from the new end.
@@ -352,7 +461,7 @@ data/topics/topic-orders/
 - **Timestamps** are assigned by the server and never go backwards, even if the clock of the machine does.
 - **One server per directory**: the server locks its data directory, and a second one pointed at the same directory refuses to start.
 
-The position of every record is kept in memory: 16 bytes per record.
+With `--index-stride 1`, the position of every record is kept in memory: 16 bytes per record. A larger stride keeps one entry every N records of a sealed segment and scans from that entry to the record you asked for. The segment still being written keeps an entry per record.
 
 ## 🔒 Security
 
@@ -395,8 +504,8 @@ Pushing a tag such as `v1.2.0` builds the binaries for Linux, macOS and Windows 
 - A replica copies one primary. It does not elect a leader, and the offsets match only while the replica has not missed records the primary already deleted.
 - A crash in the moment between storing a record and storing its idempotency key can forget that key. A restart by itself does not.
 - A browser's `EventSource` cannot set `Authorization`. Pass the API key as `access_token` on `/records/stream`.
-- Compaction keeps the old offset and replaces the value with a tombstone. It does not give that space back until the segment is rewritten, which it is, when compact runs.
-- `since` uses the timestamp stored with every record, so a time lookup does not scan values. With `--index-stride` above 1 the lookup scans from the previous index entry.
+- Compaction keeps the old offset. The value becomes empty and the record is marked `json_commit.superseded`. The rewritten segment is smaller. A range read skips the tombstone. `GET /records/{offset}` still returns it.
+- `since` uses the timestamp stored with every record. With `--index-stride` above 1 that lookup scans from the previous index entry.
 
 ## Clients
 
