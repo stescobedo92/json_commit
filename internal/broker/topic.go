@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/stescobedo92/json_commit/internal/fsutil"
@@ -38,6 +39,12 @@ type Topic struct {
 
 	imu  sync.Mutex
 	idem *idemCache
+
+	options TopicOptions
+	// more holds partitions after the first. The first partition is log.
+	more []*commitlog.Log
+	rr   uint64
+	subs []Subscription
 }
 
 // Group is the position of a consumer group in a topic.
@@ -56,8 +63,38 @@ type Group struct {
 
 func (t *Topic) Name() string { return t.name }
 
+func (t *Topic) eachLog(fn func(*commitlog.Log)) {
+	fn(t.log)
+	for _, l := range t.more {
+		fn(l)
+	}
+}
+
 // Log gives access to the records of the topic.
 func (t *Topic) Log() *commitlog.Log { return t.log }
+
+// Partitions is how many independent logs the topic has. One is the default.
+func (t *Topic) Partitions() int { return 1 + len(t.more) }
+
+// Partition returns one log of the topic. Partition 0 is Log.
+func (t *Topic) Partition(i int) (*commitlog.Log, error) {
+	if i == 0 {
+		return t.log, nil
+	}
+	if i < 0 || i-1 >= len(t.more) {
+		return nil, fmt.Errorf("%w: partition %d", ErrInvalidName, i)
+	}
+	return t.more[i-1], nil
+}
+
+// Options returns the topic's own retention, partition count and compaction.
+func (t *Topic) Options() TopicOptions {
+	o := t.options
+	if o.Partitions <= 0 {
+		o.Partitions = t.Partitions()
+	}
+	return o
+}
 
 // Produce appends the records as one batch and returns the offset of the
 // first one. cond, when its fields are set, is checked as part of the
@@ -74,7 +111,7 @@ func (t *Topic) Produce(records []commitlog.Record, idempotencyKey string, finge
 		when = cond[0]
 	}
 	if idempotencyKey == "" || !t.idem.enabled() {
-		first, err = t.log.AppendWhen(records, when)
+		first, err = t.append(records, when)
 		return first, false, err
 	}
 
@@ -89,7 +126,7 @@ func (t *Topic) Produce(records []commitlog.Record, idempotencyKey string, finge
 		}
 		return e.first, true, nil
 	}
-	first, err = t.log.AppendWhen(records, when)
+	first, err = t.append(records, when)
 	if err != nil {
 		return 0, false, err
 	}
@@ -100,6 +137,67 @@ func (t *Topic) Produce(records []commitlog.Record, idempotencyKey string, finge
 		return first, false, err
 	}
 	return first, false, nil
+}
+
+// append stores the records on the partition their key selects. Records
+// without a key take turns across the partitions. A topic with one partition
+// always uses that one.
+func (t *Topic) append(records []commitlog.Record, when commitlog.Condition) (uint64, error) {
+	return t.appendPart(t.choosePartition(records), records, when)
+}
+
+// AppendPartition stores the records on one partition. Partitions are
+// numbered from 0.
+func (t *Topic) AppendPartition(part int, records []commitlog.Record, idempotencyKey string, fingerprint [32]byte, cond ...commitlog.Condition) (uint64, bool, error) {
+	var when commitlog.Condition
+	if len(cond) > 0 {
+		when = cond[0]
+	}
+	if idempotencyKey != "" && t.idem.enabled() {
+		return 0, false, fmt.Errorf("%w: an idempotency key applies to the topic, not one partition", ErrInvalidName)
+	}
+	first, err := t.appendPart(part, records, when)
+	return first, false, err
+}
+
+func (t *Topic) appendPart(part int, records []commitlog.Record, when commitlog.Condition) (uint64, error) {
+	l, err := t.Partition(part)
+	if err != nil {
+		return 0, err
+	}
+	return l.AppendWhen(records, when)
+}
+
+func (t *Topic) choosePartition(records []commitlog.Record) int {
+	n := t.Partitions()
+	if n <= 1 {
+		return 0
+	}
+	key := ""
+	same := true
+	for i := range records {
+		if i == 0 {
+			key = records[i].Key
+			continue
+		}
+		if records[i].Key != key {
+			same = false
+			break
+		}
+	}
+	if same && key != "" {
+		return int(hashKey(key) % uint64(n))
+	}
+	return int(atomic.AddUint64(&t.rr, 1) % uint64(n))
+}
+
+func hashKey(key string) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= 1099511628211
+	}
+	return h
 }
 
 // Commit records that the group has read everything below offset.
@@ -133,6 +231,46 @@ func (t *Topic) CommitAs(group string, offset uint64, member string, epoch uint6
 	if err := t.saveGroupsLocked(); err != nil {
 		if existed {
 			t.groups[group] = old
+		} else {
+			delete(t.groups, group)
+		}
+		return err
+	}
+	return nil
+}
+
+// Advance moves the group from from to to, and only when it is still at from.
+// A group that has never committed is at the oldest readable offset.
+func (t *Topic) Advance(group string, from, to uint64, member string, epoch uint64) error {
+	if !groupNameRE.MatchString(group) {
+		return fmt.Errorf("%w: a consumer group name has 1 to 100 characters: letters, digits, '.', '_' and '-'", ErrInvalidName)
+	}
+	t.gmu.Lock()
+	defer t.gmu.Unlock()
+	if t.closed {
+		return ErrClosed
+	}
+	if err := t.checkLeaseLocked(group, member, epoch, t.now()); err != nil {
+		return err
+	}
+	cur, ok := t.groups[group]
+	if !ok {
+		cur = t.log.LowestOffset()
+	}
+	if cur != from {
+		return commitlog.ErrConditionNotMet
+	}
+	if to > t.log.NextOffset() {
+		return ErrOffsetOutOfRange
+	}
+	existed := ok
+	if !existed && len(t.groups) >= t.maxGroups {
+		return ErrTooManyGroups
+	}
+	t.groups[group] = to
+	if err := t.saveGroupsLocked(); err != nil {
+		if existed {
+			t.groups[group] = cur
 		} else {
 			delete(t.groups, group)
 		}
@@ -471,7 +609,11 @@ func (t *Topic) close() error {
 	t.gmu.Lock()
 	t.closed = true
 	t.gmu.Unlock()
-	return t.log.Close()
+	err := t.log.Close()
+	for _, l := range t.more {
+		err = errors.Join(err, l.Close())
+	}
+	return err
 }
 
 // idemCache remembers the idempotency keys of one topic for a while. Keys

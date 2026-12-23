@@ -44,6 +44,8 @@ var (
 	ErrLeaseHeld = errors.New("consumer group is held by another member")
 	// ErrStaleLease means the member's lease was replaced or renewed under a new epoch.
 	ErrStaleLease = errors.New("consumer lease is out of date")
+	// ErrNothingToNack means the group has already read every record.
+	ErrNothingToNack = errors.New("the consumer group has no record to reject")
 	// ErrClosed is returned once the broker is closed or the topic deleted.
 	ErrClosed = commitlog.ErrClosed
 )
@@ -142,10 +144,8 @@ func Open(cfg Config) (*Broker, error) {
 	}
 
 	syncs := cfg.DataDir != "" && !cfg.Log.SyncOnAppend && cfg.SyncInterval > 0
-	if syncs || cfg.Log.Retention.MaxAge > 0 {
-		b.wg.Add(1)
-		go b.maintain(syncs)
-	}
+	b.wg.Add(1)
+	go b.maintain(syncs)
 	return b, nil
 }
 
@@ -241,8 +241,49 @@ func (b *Broker) openTopic(name string) (*Topic, error) {
 		l.Close()
 		return nil, err
 	}
+	if err := t.finishOpen(logCfg); err != nil {
+		t.close()
+		return nil, err
+	}
 	b.topics[name] = t
 	return t, nil
+}
+
+func (t *Topic) finishOpen(base commitlog.Config) error {
+	o, err := t.loadOptions()
+	if err != nil {
+		return err
+	}
+	if retentionActive(o.Retention) {
+		t.log.SetRetention(o.Retention)
+	}
+	return t.openPartitions(base, o.Partitions)
+}
+
+func (t *Topic) openPartitions(base commitlog.Config, n int) error {
+	if n <= 1 {
+		return nil
+	}
+	if n > 64 {
+		return fmt.Errorf("%w: a topic has at most 64 partitions", ErrInvalidName)
+	}
+	for i := 1; i < n; i++ {
+		cfg := base
+		if t.dir == "" {
+			cfg.Dir = ""
+		} else {
+			cfg.Dir = filepath.Join(t.dir, fmt.Sprintf("p%d", i))
+		}
+		if retentionActive(t.options.Retention) {
+			cfg.Retention = t.options.Retention
+		}
+		l, err := commitlog.NewLog(cfg)
+		if err != nil {
+			return err
+		}
+		t.more = append(t.more, l)
+	}
+	return nil
 }
 
 func (b *Broker) maintain(syncs bool) {
@@ -253,24 +294,37 @@ func (b *Broker) maintain(syncs bool) {
 		defer t.Stop()
 		syncC = t.C
 	}
-	if b.cfg.Log.Retention.MaxAge > 0 {
-		t := time.NewTicker(b.cfg.RetentionInterval)
-		defer t.Stop()
-		retainC = t.C
-	}
+	retain := time.NewTicker(b.cfg.RetentionInterval)
+	defer retain.Stop()
+	retainC = retain.C
 	for {
 		select {
 		case <-b.stop:
 			return
 		case <-syncC:
 			for _, t := range b.Topics() {
-				if err := t.log.Sync(); err != nil {
-					b.cfg.Logger.Error("could not sync a topic to disk", "topic", t.name, "error", err)
-				}
+				t.eachLog(func(l *commitlog.Log) {
+					if err := l.Sync(); err != nil {
+						b.cfg.Logger.Error("could not sync a topic to disk", "topic", t.name, "error", err)
+					}
+				})
 			}
 		case <-retainC:
 			for _, t := range b.Topics() {
-				t.log.EnforceRetention()
+				t.eachLog(func(l *commitlog.Log) { l.EnforceRetention() })
+				if err := b.DeliverSubscriptions(nil); err != nil {
+					b.cfg.Logger.Error("could not deliver a subscription", "error", err)
+				}
+				if t.options.Compact {
+					if _, err := t.log.Compact(); err != nil {
+						b.cfg.Logger.Error("could not compact a topic", "topic", t.name, "error", err)
+					}
+					for _, l := range t.more {
+						if _, err := l.Compact(); err != nil {
+							b.cfg.Logger.Error("could not compact a topic", "topic", t.name, "error", err)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -308,8 +362,17 @@ func (b *Broker) TopicForWrite(name string) (*Topic, error) {
 }
 
 func (b *Broker) CreateTopic(name string) (*Topic, error) {
+	return b.CreateTopicWith(name, TopicOptions{})
+}
+
+// CreateTopicWith creates a topic and stores opt next to it. A zero
+// Partitions means one partition.
+func (b *Broker) CreateTopicWith(name string, opt TopicOptions) (*Topic, error) {
 	if !topicNameRE.MatchString(name) {
 		return nil, fmt.Errorf("%w: a topic name has 1 to 100 characters: lowercase letters, digits, '.', '_' and '-', and it starts and ends with a letter or a digit", ErrInvalidName)
+	}
+	if opt.Partitions < 0 || opt.Partitions > 64 {
+		return nil, fmt.Errorf("%w: a topic has at most 64 partitions", ErrInvalidName)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -322,7 +385,28 @@ func (b *Broker) CreateTopic(name string) (*Topic, error) {
 	if len(b.topics) >= b.cfg.MaxTopics {
 		return nil, ErrTooManyTopics
 	}
-	return b.openTopic(name)
+	t, err := b.openTopic(name)
+	if err != nil {
+		return nil, err
+	}
+	if opt == (TopicOptions{}) {
+		return t, nil
+	}
+	if err := t.saveOptions(opt); err != nil {
+		return nil, err
+	}
+	if retentionActive(opt.Retention) {
+		t.log.SetRetention(opt.Retention)
+		for _, l := range t.more {
+			l.SetRetention(opt.Retention)
+		}
+	}
+	if opt.Partitions > t.Partitions() {
+		if err := t.openPartitions(b.cfg.Log, opt.Partitions); err != nil {
+			return nil, err
+		}
+	}
+	return t, nil
 }
 
 // DeleteTopic removes a topic and everything stored in it.

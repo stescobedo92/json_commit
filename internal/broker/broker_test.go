@@ -1,12 +1,17 @@
 package broker
 
 import (
+	"bytes"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -425,6 +430,136 @@ func TestLeaseIsExclusiveAndSurvivesRestart(t *testing.T) {
 	lease, _, err = topic.AcquireLease("billing", "w1", time.Second)
 	if err != nil || lease.Epoch != 3 {
 		t.Fatalf("after release = %+v, err %v; want epoch 3", lease, err)
+	}
+}
+
+func TestNackMovesTheRecordToTheDeadLetterTopic(t *testing.T) {
+	b := mustOpen(t, Config{AutoCreateTopics: true})
+	if _, err := b.CreateTopic("orders"); err != nil {
+		t.Fatal(err)
+	}
+	topic := mustTopic(t, b, "orders")
+	produce(t, topic, "good", "bad", "next")
+	if err := topic.Commit("billing", 1); err != nil {
+		t.Fatal(err)
+	}
+	off, err := b.Nack("orders", "billing", "", 0, "unreadable")
+	if err != nil || off != 0 {
+		t.Fatalf("Nack = %d, %v", off, err)
+	}
+	dlq := mustTopic(t, b, "orders.dlq")
+	rec, err := dlq.Log().Read(0)
+	if err != nil || string(rec.Value) != "bad" || rec.Headers["json_commit.dlq.reason"] != "unreadable" {
+		t.Fatalf("dead letter = %+v, %v", rec, err)
+	}
+	committed, ok := topic.Committed("billing")
+	if !ok || committed != 2 {
+		t.Fatalf("group offset = %d, %v; want 2", committed, ok)
+	}
+	if _, err := b.Nack("orders.dlq", "billing", "", 0, ""); !errors.Is(err, ErrInvalidName) {
+		t.Fatalf("nack of a dead-letter topic: %v", err)
+	}
+}
+
+func TestTopicRetentionOverridesTheBroker(t *testing.T) {
+	b := mustOpen(t, Config{})
+	topic, err := b.CreateTopicWith("orders", TopicOptions{Retention: commitlog.Retention{MaxRecords: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	produce(t, topic, "a", "b")
+	if got := topic.Log().Stats().Records; got != 1 {
+		t.Fatalf("records = %d, want 1", got)
+	}
+	if _, err := topic.Log().Read(0); !errors.Is(err, commitlog.ErrOffsetNotFound) {
+		t.Fatalf("the record over the limit is still readable: %v", err)
+	}
+}
+
+func TestPartitionsKeepAKeyTogether(t *testing.T) {
+	b := mustOpen(t, Config{})
+	topic, err := b.CreateTopicWith("orders", TopicOptions{Partitions: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if topic.Partitions() != 2 {
+		t.Fatalf("partitions = %d, want 2", topic.Partitions())
+	}
+	if _, _, err := topic.Produce([]commitlog.Record{{Key: "acct", Value: []byte("a")}}, "", [32]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := topic.Produce([]commitlog.Record{{Key: "acct", Value: []byte("b")}}, "", [32]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	p := int(hashKey("acct") % 2)
+	log, err := topic.Partition(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := log.Stats().Records; got != 2 {
+		t.Fatalf("partition %d has %d records, want 2", p, got)
+	}
+	other, _ := topic.Partition(1 - p)
+	if got := other.Stats().Records; got != 0 {
+		t.Fatalf("the other partition has %d records, want 0", got)
+	}
+}
+
+func TestSnapshotRestoresOffsetsAndGroups(t *testing.T) {
+	dir := t.TempDir()
+	b := mustOpen(t, Config{DataDir: dir})
+	topic := mustTopic(t, b, "")
+	produce(t, topic, "a", "b")
+	if err := topic.Commit("billing", 1); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := topic.WriteSnapshot(&buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	os.RemoveAll(dir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b = mustOpen(t, Config{DataDir: dir})
+	if err := b.RestoreSnapshot("default", bytes.NewReader(buf.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	topic = mustTopic(t, b, "")
+	if got := topic.Log().Stats().Records; got != 2 {
+		t.Fatalf("records after restore = %d, want 2", got)
+	}
+	off, ok := topic.Committed("billing")
+	if !ok || off != 1 {
+		t.Fatalf("group after restore = %d, %v; want 1", off, ok)
+	}
+}
+
+func TestWebhookDeliversARecord(t *testing.T) {
+	b := mustOpen(t, Config{AutoCreateTopics: true})
+	var got atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got.Store(string(body))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	if _, err := b.CreateTopic("orders"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Subscribe("orders", srv.URL); err != nil {
+		t.Fatal(err)
+	}
+	produce(t, mustTopic(t, b, "orders"), "hello")
+	if err := b.DeliverSubscriptions(srv.Client()); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := got.Load().(string)
+	if !strings.Contains(body, "aGVsbG8=") {
+		t.Fatalf("delivery = %s", body)
 	}
 }
 
