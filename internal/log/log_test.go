@@ -1129,6 +1129,71 @@ func TestOpenRefusesCorruptSealedSegment(t *testing.T) {
 
 func uint64p(n uint64) *uint64 { return &n }
 
+func TestSparseIndexAndGzipSurviveReopen(t *testing.T) {
+	dir := t.TempDir()
+	clock := newTestClock(t0)
+	cfg := Config{Dir: dir, SegmentMaxBytes: 200, IndexStride: 4, CompressSealed: true, Now: clock.Now}
+	l := mustOpen(t, cfg)
+	for i := 0; i < 20; i++ {
+		if _, err := l.Append(Record{Key: "k", Value: []byte(strings.Repeat("x", 40))}); err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(time.Second)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	l = mustOpen(t, cfg)
+	recs, _, err := l.ReadRange(0, 100, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 20 || recs[19].Offset != 19 {
+		t.Fatalf("reopened %d records, last offset %d", len(recs), recs[len(recs)-1].Offset)
+	}
+	since := l.OffsetForTime(t0.Add(7 * time.Second))
+	if since != 7 {
+		t.Errorf("OffsetForTime = %d, want 7", since)
+	}
+	gz, err := filepath.Glob(filepath.Join(dir, "*.log.gz"))
+	if err != nil || len(gz) == 0 {
+		t.Fatalf("sealed segments = %v, %v; want a gzip file", gz, err)
+	}
+}
+
+func TestLatestAndCompact(t *testing.T) {
+	eachMode(t, func(t *testing.T, open func(Config) *Log) {
+		l := open(Config{})
+		for _, value := range []string{"v1", "v2"} {
+			if _, err := l.Append(Record{Key: "acct", Value: []byte(value)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := l.Append(Record{Value: []byte("no-key")}); err != nil {
+			t.Fatal(err)
+		}
+		got, ok, err := l.Latest("acct")
+		if err != nil || !ok || string(got.Value) != "v2" || got.Offset != 1 {
+			t.Fatalf("Latest = %+v, %v, %v; want offset 1 v2", got, ok, err)
+		}
+		n, err := l.Compact()
+		if err != nil || n != 1 {
+			t.Fatalf("Compact = %d, %v; want 1", n, err)
+		}
+		recs, _, err := l.ReadRange(0, 10, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := valuesOf(recs), []string{"v2", "no-key"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("after compact = %v, want %v", got, want)
+		}
+		old, err := l.Read(0)
+		if err != nil || old.Headers[HeaderSuperseded] != "1" || len(old.Value) != 0 {
+			t.Fatalf("superseded record = %+v, %v", old, err)
+		}
+	})
+}
+
 func TestAppendWhenOffsetMatches(t *testing.T) {
 	eachMode(t, func(t *testing.T, open func(Config) *Log) {
 		l := open(Config{})

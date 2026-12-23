@@ -22,6 +22,8 @@ type segment interface {
 	close() error
 	// remove closes the segment and deletes what it stored.
 	remove() error
+	// rewrite replaces the stored records, keeping each record's offset.
+	rewrite(recs []Record) error
 }
 
 type indexEntry struct {
@@ -35,16 +37,32 @@ type segIndex struct {
 	base    uint64 // offset of entries[0]
 	entries []indexEntry
 	end     int64 // position after the last frame
+	// span is the number of records when entries is only a sample of them.
+	// Zero means entries holds every record.
+	span uint64
+	// locate returns the file position of an offset when entries is a sample.
+	locate func(uint64) int64
+	// findTime returns the offset of the first record at ts or later when
+	// entries is a sample.
+	findTime func(int64) uint64
 }
 
 func (x *segIndex) idx() *segIndex { return x }
 
 // next is the offset after the last record of the segment.
-func (x *segIndex) next() uint64 { return x.base + uint64(len(x.entries)) }
+func (x *segIndex) next() uint64 {
+	if x.span > 0 {
+		return x.base + x.span
+	}
+	return x.base + uint64(len(x.entries))
+}
 
 // posOf is the position of the record at off, or the end of the segment when
 // off is past the last record.
 func (x *segIndex) posOf(off uint64) int64 {
+	if x.locate != nil {
+		return x.locate(off)
+	}
 	if off >= x.next() {
 		return x.end
 	}
@@ -62,6 +80,9 @@ func (x *segIndex) add(size int, ts int64) {
 // searchTime returns the offset of the first record whose timestamp is ts or
 // later, or next() when there is none. Timestamps never decrease.
 func (x *segIndex) searchTime(ts int64) uint64 {
+	if x.findTime != nil {
+		return x.findTime(ts)
+	}
 	i := sort.Search(len(x.entries), func(i int) bool { return x.entries[i].ts >= ts })
 	return x.base + uint64(i)
 }
@@ -103,6 +124,17 @@ func (s *memSegment) read(from uint64, n int) ([]Record, error) {
 	out := make([]Record, n)
 	copy(out, s.recs[i:i+n])
 	return out, nil
+}
+
+func (s *memSegment) rewrite(recs []Record) error {
+	s.entries = nil
+	s.end = 0
+	s.recs = make([]Record, len(recs))
+	copy(s.recs, recs)
+	for i := range s.recs {
+		s.add(encodedSize(&s.recs[i]), s.recs[i].Timestamp.UnixNano())
+	}
+	return nil
 }
 
 func (s *memSegment) trim(start uint64) {

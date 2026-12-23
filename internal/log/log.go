@@ -58,6 +58,12 @@ type Config struct {
 	Now func() time.Time
 	// Logger receives the warnings of the log. Nil discards them.
 	Logger *slog.Logger
+	// IndexStride is how many records share one in-memory index entry of a
+	// sealed segment. Zero and one keep an entry per record.
+	IndexStride int
+	// CompressSealed gzips a segment once it will receive no more records.
+	// The segment that is still appended to stays plain.
+	CompressSealed bool
 }
 
 // Stats describes the records the log holds.
@@ -157,7 +163,10 @@ func (l *Log) load() (err error) {
 
 	for i, base := range bases {
 		path := filepath.Join(dir, segmentName(base))
-		seg, dropped, err := openFileSegment(path, base, i == len(bases)-1)
+		if _, statErr := os.Stat(path); errors.Is(statErr, fs.ErrNotExist) {
+			path += ".gz"
+		}
+		seg, dropped, err := openFileSegment(path, base, i == len(bases)-1, l.cfg.IndexStride, l.cfg.CompressSealed)
 		if err != nil {
 			return fmt.Errorf("open segment %s: %w", path, err)
 		}
@@ -172,7 +181,7 @@ func (l *Log) load() (err error) {
 		l.segments = append(l.segments, seg)
 	}
 	if len(l.segments) == 0 {
-		seg, err := createFileSegment(dir, start)
+		seg, err := createFileSegment(dir, start, l.cfg.IndexStride, l.cfg.CompressSealed)
 		if err != nil {
 			return err
 		}
@@ -214,9 +223,20 @@ func segmentBases(dir string) ([]uint64, error) {
 		case strings.HasSuffix(name, ".tmp"):
 			os.Remove(filepath.Join(dir, name))
 		case strings.HasSuffix(name, indexSuffix):
-			if !names[strings.TrimSuffix(name, indexSuffix)+logSuffix] {
+			plain := strings.TrimSuffix(name, indexSuffix) + logSuffix
+			if !names[plain] && !names[plain+".gz"] {
 				os.Remove(filepath.Join(dir, name))
 			}
+		case strings.HasSuffix(name, ".log.gz"):
+			if names[strings.TrimSuffix(name, ".gz")] {
+				os.Remove(filepath.Join(dir, name))
+				break
+			}
+			base, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimSuffix(name, ".gz"), logSuffix), 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("%w: unexpected file %s", ErrCorrupt, filepath.Join(dir, name))
+			}
+			bases = append(bases, base)
 		case strings.HasSuffix(name, logSuffix):
 			base, err := strconv.ParseUint(strings.TrimSuffix(name, logSuffix), 10, 64)
 			if err != nil {
@@ -451,7 +471,7 @@ func (l *Log) rollLocked() error {
 	if err := active.seal(); err != nil {
 		return err
 	}
-	seg, err := createFileSegment(l.cfg.Dir, active.idx().next())
+	seg, err := createFileSegment(l.cfg.Dir, active.idx().next(), l.cfg.IndexStride, l.cfg.CompressSealed)
 	if err != nil {
 		return err
 	}
@@ -514,7 +534,16 @@ func (l *Log) ReadRange(from uint64, limit int, maxBytes int64) (records []Recor
 		if err != nil {
 			return nil, 0, err
 		}
-		records = append(records, recs...)
+		for i := range recs {
+			if superseded(&recs[i]) {
+				continue
+			}
+			records = append(records, recs[i])
+			if len(records) == limit {
+				from = recs[i].Offset + 1
+				return records, from, nil
+			}
+		}
 		used += x.posOf(from+uint64(n)) - x.posOf(from)
 		from += uint64(n)
 		if maxBytes > 0 && used >= maxBytes {
@@ -622,6 +651,38 @@ func (l *Log) offsetForBytesLocked(limit int64) uint64 {
 	return l.start
 }
 
+// Latest returns the newest readable record with key.
+func (l *Log) Latest(key string) (Record, bool, error) {
+	if key == "" {
+		return Record{}, false, nil
+	}
+	l.mu.Lock()
+	offset, ok, err := l.latestKeyLocked(key)
+	l.mu.Unlock()
+	if err != nil || !ok {
+		return Record{}, false, err
+	}
+	rec, err := l.Read(offset)
+	if err != nil {
+		return Record{}, false, err
+	}
+	return rec, true, nil
+}
+
+// SetRetention replaces the retention limits and applies them at once.
+func (l *Log) SetRetention(r Retention) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cfg.Retention = r
+	if !l.closed {
+		l.enforceRetentionLocked()
+	}
+}
+
+func superseded(rec *Record) bool {
+	return rec.Headers != nil && rec.Headers[HeaderSuperseded] == "1"
+}
+
 // EnforceRetention removes the records that exceed the retention limits. The
 // limits are applied on every append; calling this from time to time removes
 // records that became too old in a log that receives no appends.
@@ -711,6 +772,22 @@ func (l *Log) Wait(ctx context.Context, offset uint64) error {
 			return ctx.Err()
 		}
 	}
+}
+
+// Freeze calls fn while no append can run, after the segments have been
+// synced. fn may read the files of a log that is stored on disk.
+func (l *Log) Freeze(fn func() error) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return ErrClosed
+	}
+	for _, seg := range l.segments {
+		if err := seg.sync(); err != nil {
+			return err
+		}
+	}
+	return fn()
 }
 
 // Sync writes the appends that are still in the buffers of the operating

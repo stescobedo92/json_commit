@@ -20,6 +20,11 @@ type Record struct {
 	Value     []byte            `json:"value"`
 }
 
+// HeaderSuperseded marks a record that compaction replaced with a newer one
+// for the same key. Its offset stays, so a reader can still address it, and
+// a range read skips it.
+const HeaderSuperseded = "json_commit.superseded"
+
 // MaxRecordBytesLimit is the highest value Config.MaxRecordBytes can take.
 // It keeps every record, with its framing, within the size the log accepts
 // when it reads a segment back.
