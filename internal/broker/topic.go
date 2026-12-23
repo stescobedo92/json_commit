@@ -1,6 +1,8 @@
 package broker
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +17,10 @@ import (
 	commitlog "github.com/stescobedo92/json_commit/internal/log"
 )
 
-const groupsFile = "consumers.json"
+const (
+	groupsFile = "consumers.json"
+	idemFile   = "idempotency.json"
+)
 
 // Topic is a named log with the offsets committed by its consumer groups. It
 // is safe for concurrent use.
@@ -82,7 +87,12 @@ func (t *Topic) Produce(records []commitlog.Record, idempotencyKey string, finge
 	if err != nil {
 		return 0, false, err
 	}
-	t.idem.put(idempotencyKey, fingerprint, first, now)
+	if err := t.idem.put(idempotencyKey, fingerprint, first, now); err != nil {
+		// The record is stored and the key is remembered in this process, so
+		// a retry is answered from memory. The error means it could not be
+		// written next to the topic, and a restart would forget it.
+		return first, false, err
+	}
 	return first, false, nil
 }
 
@@ -234,9 +244,12 @@ func (t *Topic) close() error {
 
 // idemCache remembers the idempotency keys of one topic for a while. Keys
 // are stored in the order they arrive, which is also the order they expire.
+// On disk they live in idempotency.json, so a restart within the TTL still
+// answers a retry with the first offset.
 type idemCache struct {
 	ttl     time.Duration
 	max     int
+	dir     string
 	entries map[string]idemEntry
 	queue   []idemSlot
 	seq     uint64
@@ -256,8 +269,8 @@ type idemSlot struct {
 	seq uint64
 }
 
-func newIdemCache(ttl time.Duration, max int) *idemCache {
-	return &idemCache{ttl: ttl, max: max, entries: make(map[string]idemEntry)}
+func newIdemCache(ttl time.Duration, max int, dir string) *idemCache {
+	return &idemCache{ttl: ttl, max: max, dir: dir, entries: make(map[string]idemEntry)}
 }
 
 func (c *idemCache) enabled() bool { return c.ttl > 0 }
@@ -270,7 +283,14 @@ func (c *idemCache) get(key string, now time.Time) (idemEntry, bool) {
 	return e, true
 }
 
-func (c *idemCache) put(key string, fingerprint [32]byte, first uint64, now time.Time) {
+func (c *idemCache) put(key string, fingerprint [32]byte, first uint64, now time.Time) error {
+	c.remember(key, fingerprint, first, now.Add(c.ttl), now)
+	return c.save(now)
+}
+
+// remember stores a key that expires at expires. now decides which older
+// keys are already due to be dropped.
+func (c *idemCache) remember(key string, fingerprint [32]byte, first uint64, expires, now time.Time) {
 	delete(c.entries, key) // an expired entry for the same key, if any
 	// Make room: drop what expired, and the oldest keys when the cache is full.
 	for len(c.queue) > 0 {
@@ -286,6 +306,72 @@ func (c *idemCache) put(key string, fingerprint [32]byte, first uint64, now time
 		c.queue = c.queue[1:]
 	}
 	c.seq++
-	c.entries[key] = idemEntry{fingerprint: fingerprint, first: first, expires: now.Add(c.ttl), seq: c.seq}
+	c.entries[key] = idemEntry{fingerprint: fingerprint, first: first, expires: expires, seq: c.seq}
 	c.queue = append(c.queue, idemSlot{key: key, seq: c.seq})
+}
+
+type idemDoc struct {
+	Entries []idemStored `json:"entries"`
+}
+
+type idemStored struct {
+	Key         string    `json:"key"`
+	Fingerprint string    `json:"fingerprint"`
+	First       uint64    `json:"first"`
+	Expires     time.Time `json:"expires"`
+}
+
+func (c *idemCache) load(now time.Time) error {
+	if c.dir == "" || !c.enabled() {
+		return nil
+	}
+	path := filepath.Join(c.dir, idemFile)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var doc idemDoc
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	for _, stored := range doc.Entries {
+		if !now.Before(stored.Expires) {
+			continue
+		}
+		raw, err := hex.DecodeString(stored.Fingerprint)
+		if err != nil || len(raw) != sha256.Size {
+			return fmt.Errorf("%s: the fingerprint of %q is not valid", path, stored.Key)
+		}
+		var fingerprint [sha256.Size]byte
+		copy(fingerprint[:], raw)
+		c.remember(stored.Key, fingerprint, stored.First, stored.Expires, now)
+	}
+	return nil
+}
+
+func (c *idemCache) save(now time.Time) error {
+	if c.dir == "" {
+		return nil
+	}
+	doc := idemDoc{}
+	for _, slot := range c.queue {
+		e, ok := c.entries[slot.key]
+		if !ok || e.seq != slot.seq || !now.Before(e.expires) {
+			continue
+		}
+		doc.Entries = append(doc.Entries, idemStored{
+			Key:         slot.key,
+			Fingerprint: hex.EncodeToString(e.fingerprint[:]),
+			First:       e.first,
+			Expires:     e.expires,
+		})
+	}
+	data, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	return fsutil.WriteFileAtomic(filepath.Join(c.dir, idemFile), data)
 }

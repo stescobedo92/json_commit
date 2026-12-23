@@ -68,7 +68,7 @@ var (
 	paramWait = paramDoc{"wait", "query", "string",
 		`When there is nothing to return, wait up to this long for new records: a duration such as "30s", or a number of seconds. The longest wait is 60 seconds.`}
 	paramIdempotencyKey = paramDoc{"Idempotency-Key", "header", "string",
-		"Makes the request safe to retry: a second request with the same key and the same body appends nothing and returns the offsets of the first, with status 200 and the header Idempotent-Replayed: true. Keys are remembered for a limited time and are lost when the server restarts."}
+		"Makes the request safe to retry: a second request with the same key and the same body appends nothing and returns the offsets of the first, with status 200 and the header Idempotent-Replayed: true. Keys are stored with the topic until they expire, including across a restart. A crash in the moment after the record is stored can still lose the key."}
 )
 
 func (s *Server) routes() []route {

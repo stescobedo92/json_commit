@@ -328,6 +328,45 @@ func TestIdempotentRetrySkipsTheCondition(t *testing.T) {
 	}
 }
 
+func TestIdempotencyKeySurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	clock := &testClock{now: t0}
+	open := func() *Broker {
+		return mustOpen(t, Config{DataDir: dir, IdempotencyTTL: time.Minute, Log: commitlog.Config{Now: clock.Now}})
+	}
+	b := open()
+	sum := [32]byte{7}
+	if _, _, err := mustTopic(t, b, "").Produce(rec("a"), "invoice-7", sum); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	b = open()
+	topic := mustTopic(t, b, "")
+	first, replayed, err := topic.Produce(rec("a"), "invoice-7", sum)
+	if err != nil || first != 0 || !replayed {
+		t.Fatalf("after restart = %d, %v, %v; want 0, true, nil", first, replayed, err)
+	}
+	if _, _, err := topic.Produce(rec("b"), "invoice-7", [32]byte{8}); !errors.Is(err, ErrIdempotencyMismatch) {
+		t.Fatalf("different body after restart: err = %v, want ErrIdempotencyMismatch", err)
+	}
+	if got := topic.Log().Stats().Records; got != 1 {
+		t.Fatalf("records = %d, want 1", got)
+	}
+
+	clock.Advance(2 * time.Minute)
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b = open()
+	first, replayed, err = mustTopic(t, b, "").Produce(rec("a"), "invoice-7", sum)
+	if err != nil || first != 1 || replayed {
+		t.Fatalf("expired key after restart = %d, %v, %v; want 1, false, nil", first, replayed, err)
+	}
+}
+
 func TestIdempotencyKeyExpires(t *testing.T) {
 	clock := &testClock{now: t0}
 	b := mustOpen(t, Config{IdempotencyTTL: time.Minute, Log: commitlog.Config{Now: clock.Now}})

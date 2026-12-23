@@ -226,9 +226,13 @@ func (b *Broker) openTopic(name string) (*Topic, error) {
 		// Every commit rewrites the file with all the groups, so their
 		// number has to stay small.
 		maxGroups: b.cfg.MaxGroupsPerTopic,
-		idem:      newIdemCache(b.cfg.IdempotencyTTL, b.cfg.IdempotencyKeys),
+		idem:      newIdemCache(b.cfg.IdempotencyTTL, b.cfg.IdempotencyKeys, logCfg.Dir),
 	}
 	if err := t.loadGroups(); err != nil {
+		l.Close()
+		return nil, err
+	}
+	if err := t.idem.load(t.now()); err != nil {
 		l.Close()
 		return nil, err
 	}

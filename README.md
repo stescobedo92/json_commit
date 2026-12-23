@@ -208,7 +208,7 @@ curl -X POST http://localhost:8080/records \
 
 The first request answers `201 Created`. A repeat with the same key and the same body stores nothing and answers `200 OK` with the same offset and the header `Idempotent-Replayed: true`. The same key with a different body is refused with `422`.
 
-Keys are kept in memory for 10 minutes, up to 10,000 per topic, and are forgotten when the server restarts.
+Keys are kept for 10 minutes, up to 10,000 per topic. With a data directory they are stored next to the topic, so a retry after a restart still gets the first offset. A crash in the moment after the record is stored and before the key is saved can still lose the key.
 
 ### Back up and restore
 
@@ -346,5 +346,5 @@ Pushing a tag such as `v1.2.0` builds the binaries for Linux, macOS and Windows 
 ## Limits
 
 - It is a single server. There is no replication: the durability of a topic is the durability of its disk.
-- Idempotency keys are not stored on disk.
+- A crash in the moment between storing a record and storing its idempotency key can forget that key. A restart by itself does not.
 - A stream cannot send an API key from a browser's `EventSource`, which does not allow custom headers. Use long polling there.
